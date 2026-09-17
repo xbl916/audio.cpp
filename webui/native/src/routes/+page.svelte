@@ -34,6 +34,7 @@
   import MediaPreview from '$lib/MediaPreview.svelte';
   import { defaultChunkBudget, splitTtsChunks } from '$lib/text';
   import { UI_THEME_STORAGE_KEY, resolvedTheme, resolveUiTheme, uiThemes, type UiTheme } from '$lib/theme';
+  import { modelStudioPanelFor, type GenericControlReplacements } from '$lib/models/panels';
   import Arena from './Arena.svelte';
   import type {
     AudioOutput,
@@ -60,6 +61,7 @@
   let server: ServerHealth | null = null;
   let installed: boolean | null = null;
   let loadingModel = false;
+  let loraUploading = false;
   let running = false;
   let rewritingCaption = false;
   let status = 'Ready';
@@ -150,9 +152,11 @@
     'firered_audio',
     'fireredtts3',
     'irodori_tts',
+    'kokoro_tts',
     'meanvc2',
     'midashenglm_gen'
   ]);
+  const noGenericControlReplacements: GenericControlReplacements = {};
 
   function chooseUiLanguage(code: string) {
     uiLanguage = resolveUiLanguage([code]);
@@ -243,38 +247,14 @@
 
   function setParameterValue(spec: ParamSpec, value: unknown) {
     advancedValues = { ...advancedValues, [spec.name]: value };
+    if (selected?.family === 'yue2' && spec.scope === 'session') {
+      isLoaded = loadedModels.some((model) => model.id === selectedId && model.loaded &&
+        modelMatchesSelectedPackage(model, selected));
+    }
     if (selected?.family === 'minimax_h3' && spec.name === 'num_frames') {
       const frames = Number(value);
       if (Number.isFinite(frames) && frames > 0) duration = frames / 24;
     }
-  }
-
-  const yue2ComponentParamNames = ['main_gguf', 'vae_gguf'];
-  const yue2CoreParamNames = ['style', 'cot', 'cfg_scale', 'num_inference_steps'];
-  const yue2AbcParamNames = ['abc', 'abc_file'];
-  const yue2SemanticParamNames = [
-    'semantic_temperature',
-    'semantic_top_p',
-    'semantic_top_k',
-    'semantic_repetition_penalty',
-    'semantic_penalty_window',
-    'semantic_min_tokens',
-    'semantic_max_tokens'
-  ];
-  const yue2PlannerParamNames = [
-    'abc_temperature',
-    'abc_top_p',
-    'abc_top_k',
-    'abc_repetition_penalty',
-    'abc_penalty_window',
-    'abc_min_tokens',
-    'abc_max_tokens'
-  ];
-
-  function parameterSpecsByName(names: string[]) {
-    return names
-      .map((name) => paramSpecs.find((spec) => spec.name === name))
-      .filter((spec): spec is ParamSpec => spec !== undefined);
   }
 
   function ensureYue2DefaultLyrics(entry = selected) {
@@ -316,6 +296,7 @@
     cosyvoice3: 'CosyVoice3',
     magpie_tts: 'MagpieTTS',
     meanvc2: 'MeanVC2',
+    niagara_asr: 'Niagara ASR',
     personaplex: 'PersonaPlex'
   };
 
@@ -429,12 +410,10 @@
   })).filter((group) => group.entries.length > 0);
   $: isLoaded = loadedModels.some((model) => model.id === selectedId && model.loaded &&
     modelMatchesSelectedPackage(model, selected));
-  $: isYue2 = selected?.family === 'yue2';
-  $: yue2ComponentSpecs = isYue2 ? parameterSpecsByName(yue2ComponentParamNames) : [];
-  $: yue2CoreSpecs = isYue2 ? parameterSpecsByName(yue2CoreParamNames) : [];
-  $: yue2AbcSpecs = isYue2 ? parameterSpecsByName(yue2AbcParamNames) : [];
-  $: yue2SemanticSpecs = isYue2 ? parameterSpecsByName(yue2SemanticParamNames) : [];
-  $: yue2PlannerSpecs = isYue2 ? parameterSpecsByName(yue2PlannerParamNames) : [];
+  $: modelStudioPanelConfig = modelStudioPanelFor(selected?.family);
+  $: modelStudioPanel = modelStudioPanelConfig?.component;
+  $: replacesGenericControls = modelStudioPanelConfig?.replacesGenericControls || noGenericControlReplacements;
+  $: usesYue2Request = modelStudioPanelConfig?.requestMode === 'yue2';
   $: isFireRedAudioEdit = selected?.id === 'firered-audio-semantic-edit' ||
     selected?.id === 'firered-audio-acoustic-edit';
   $: allowsAutoDuration = selected?.family === 'ace_step';
@@ -447,12 +426,13 @@
   ) && selected?.task === 'tts';
   $: needsSource = ['asr', 'vc', 'svc', 's2s', 'sep', 'vad', 'diar', 'align', 'midi'].includes(selected?.task) ||
     isFireRedAudioEdit;
-  $: acceptsSource = needsSource || (selected?.task === 'gen' && !isYue2);
+  $: acceptsSource = needsSource || (selected?.task === 'gen' && !replacesGenericControls.genSource);
   $: acceptsVideo = selected?.request_options?.includes('video') === true;
   $: needsVoice = (['clon', 'vc', 'svc'].includes(selected?.task) && selected?.family !== 'rvc') ||
     (selected?.task === 's2s' && selected?.family === 'personaplex') ||
     (selected?.task === 'tts' && !['supertonic'].includes(selected?.family) && !supportsTextOnlyTts);
   $: usesVibeVoiceSpeakerFiles = selected?.family === 'vibevoice';
+  $: usesBuiltInVoiceSelector = Boolean(selected?.builtin_voices?.length);
   $: isQwenBase = selected?.task === 'tts' && selected?.family === 'qwen3_tts' &&
     !selected?.id.includes('custom');
   $: allowsQuickStartVoice = ['tts', 'clon'].includes(selected?.task);
@@ -462,14 +442,20 @@
   $: referenceTextRequired = requiresRequestOption(selected, 'reference_text') ||
     (Boolean(voiceFile) && isQwenBase);
   $: quickStartVoices = server && !server.ui_management
-    ? configuredVoices
+    ? Array.from(new Set([
+        ...configuredVoices,
+        ...(usesBuiltInVoiceSelector ? selected?.builtin_voices || [] : [])
+      ]))
+    : usesBuiltInVoiceSelector
+      ? selected?.builtin_voices || []
     : Object.entries(demoVoiceSources)
       .filter(([, source]) => bundledVoices.includes(source))
       .map(([voice]) => voice);
-  $: quickStartVoicePreview = quickStartVoice && server?.ui_management !== false
+  $: quickStartVoicePreview = quickStartVoice && server?.ui_management !== false && !usesBuiltInVoiceSelector
     ? voicePreviewUrl(demoVoiceSources[quickStartVoice] || quickStartVoice)
     : '';
-  $: showsText = ['tts', 'clon', 'gen', 's2s', 'align', 'vdes'].includes(selected?.task) && !isYue2;
+  $: showsText = ['tts', 'clon', 'gen', 's2s', 'align', 'vdes'].includes(selected?.task) &&
+    !replacesGenericControls.text;
   $: supportsLiveAsr = selected?.task === 'asr' &&
     ['voxtral_realtime', 'nemotron_asr', 'higgs_audio_stt', 'sense_asr', 'vibevoice_asr_streaming'].includes(selected?.family);
   $: modelInventoryLoading = server === null ||
@@ -1047,12 +1033,23 @@
     } else if (selected?.task === 'gen') {
       duration = 30;
     }
-    if (isYue2) {
+    if (selected?.family === 'yue2') {
+      if (server?.ui_management === false) {
+        const configured = loadedModels.find((model) => model.id === selectedId)?.session_options;
+        advancedValues = {
+          ...advancedValues,
+          lora: configured?.['yue2.lora'] ?? '',
+          lora_scale: Number(configured?.['yue2.lora_scale'] ?? 1)
+        };
+      }
       text = '';
       lyrics = '';
       ensureYue2DefaultLyrics();
     } else if (!text.trim() && selected?.default_text) {
       text = selected.default_text;
+    }
+    if (selected?.builtin_voices?.length && selected.default_voice && !quickStartVoice) {
+      quickStartVoice = selected.default_voice;
     }
     advancedJson = '{}';
   }
@@ -1159,6 +1156,7 @@
   }
 
   async function doLoad(modeOverride?: string) {
+    if (usesYue2Request && loraUploading) return;
     if (!selectedId) {
       status = 'Choose an installed model before loading.';
       warningStatus = status;
@@ -1291,7 +1289,7 @@
       .filter(([name, value]) => {
         const spec = paramSpecs.find((candidate) => candidate.name === name);
         if (spec?.scope === 'session') return false;
-        if (isYue2 && typeof value === 'string' && value.trim().length === 0) return false;
+        if (usesYue2Request && typeof value === 'string' && value.trim().length === 0) return false;
         return true;
       }));
     return { ...defaults, ...requestValues, ...raw };
@@ -1492,7 +1490,13 @@
     }
     try {
       configuredVoices = await availableVoices(selectedId);
-      if (quickStartVoice && !configuredVoices.includes(quickStartVoice)) quickStartVoice = '';
+      if (quickStartVoice) {
+        const allowed = new Set([
+          ...configuredVoices,
+          ...(usesBuiltInVoiceSelector ? selected?.builtin_voices || [] : [])
+        ]);
+        if (!allowed.has(quickStartVoice)) quickStartVoice = '';
+      }
     } catch (error) {
       configuredVoices = [];
       log(`Configured voices unavailable: ${error instanceof Error ? error.message : error}`);
@@ -1617,7 +1621,7 @@
   }
 
   async function run() {
-    if (running) return;
+    if (running || (usesYue2Request && loraUploading)) return;
     if (!selectedId) {
       status = 'Choose an installed model before running a request.';
       warningStatus = status;
@@ -1722,10 +1726,10 @@
       } else {
         if (needsSource && !audio) throw new StatusWarning('Choose a source audio file.');
         const request: Record<string, unknown> = { options };
-        if (['gen', 's2s', 'align'].includes(selected.task) && text.trim() && !isYue2) request.text = text;
-        if (['gen', 's2s', 'align'].includes(selected.task) && language.trim() && !isYue2) request.language = language;
+        if (['gen', 's2s', 'align'].includes(selected.task) && text.trim() && !usesYue2Request) request.text = text;
+        if (['gen', 's2s', 'align'].includes(selected.task) && language.trim() && !usesYue2Request) request.language = language;
         if (selected.task === 'gen') {
-          if (isYue2) {
+          if (usesYue2Request) {
             request.lyrics = lyrics.trim();
           } else {
             const resolvedText = requestText();
@@ -2210,7 +2214,7 @@
           <span>{selectedId ? tr('studio.estimatedVram', { value: selected?.min_vram_gb || '?' }) : tr('studio.vram')}</span>
         </div>
 
-        {#if selectedId && (selected.install_packages || []).length && !isYue2}
+        {#if selectedId && (selected.install_packages || []).length && !replacesGenericControls.packageButtons}
           <div class="studio-package-buttons" aria-label="Model format">
             {#each studioPackageSlots(selected) as slot}
               {@const choice = slot.choice}
@@ -2228,7 +2232,7 @@
           </div>
         {:else}
           <button class="single-model-toggle" class:resident={isLoaded}
-            disabled={!selectedId || loadingModel || installed === false || !server?.ui_management}
+            disabled={!selectedId || loadingModel || (usesYue2Request && loraUploading) || installed === false || !server?.ui_management}
             title={!server?.ui_management ? 'Configured by server config' : isLoaded ? tr('studio.unload') : tr('studio.load')}
             on:click={toggleSingleModel}>
             {!server?.ui_management ? (isLoaded ? tr('studio.bundledLoaded') : 'Configured') :
@@ -2269,126 +2273,27 @@
         {/if}
 
         {#if selected.task === 'gen'}
-          {#if isYue2}
-            <div class="model-form yue2-form">
-              <label for="lyrics">{tr('request.lyrics')} <span>{tr('voice.required')}</span></label>
-              <textarea id="lyrics" rows="5" bind:value={lyrics} required aria-required="true"
-                placeholder="[Verse]&#10;...&#10;[Chorus]&#10;..."></textarea>
-
-              <div class="field-grid">
-                <div>
-                  <label for="seed">{tr('request.seed')} <span>{tr('request.randomSeed')}</span></label>
-                  <input id="seed" type="number" min="-1" max="4294967295" step="1" bind:value={seed} />
-                </div>
-                {#each yue2ComponentSpecs as spec}
-                  <div>
-                    <label for={'param-' + spec.name}>{localizedParameterText(spec, 'label', tr)}</label>
-                    <select id={'param-' + spec.name} value={String(advancedValues[spec.name] ?? '')}
-                      on:change={(event) => setParameterValue(spec, event.currentTarget.value)}>
-                      {#each spec.choices || [] as choice}<option value={choice}>{choice}</option>{/each}
-                    </select>
-                    {#if localizedParameterText(spec, 'info', tr)}<small>{localizedParameterText(spec, 'info', tr)}</small>{/if}
-                  </div>
-                {/each}
-              </div>
-
-              <div class="parameter-grid">
-                {#each yue2CoreSpecs as spec}
-                  <div class:wide={spec.type === 'text'}>
-                    <label for={'param-' + spec.name}>{localizedParameterText(spec, 'label', tr)}</label>
-                    {#if spec.type === 'choice'}
-                      <select id={'param-' + spec.name} value={String(advancedValues[spec.name] ?? '')}
-                        on:change={(event) => setParameterValue(spec, event.currentTarget.value)}>
-                        {#each spec.choices || [] as choice}<option value={choice}>{choice}</option>{/each}
-                      </select>
-                    {:else if spec.type === 'slider'}
-                      <div class="range">
-                        <input id={'param-' + spec.name} type="range" min={spec.minimum} max={spec.maximum} step={spec.step}
-                          value={Number(advancedValues[spec.name] ?? spec.default)}
-                          on:input={(event) => setParameterValue(spec, event.currentTarget.valueAsNumber)} />
-                        <output>{String(advancedValues[spec.name])}</output>
-                      </div>
-                    {:else}
-                      <input id={'param-' + spec.name} type={spec.type === 'number' ? 'number' : 'text'}
-                        min={spec.minimum} max={spec.maximum} step={spec.step}
-                        value={String(advancedValues[spec.name] ?? '')}
-                        placeholder={localizedParameterText(spec, 'placeholder', tr)}
-                        on:input={(event) => setParameterValue(spec,
-                          spec.type === 'number' ? event.currentTarget.valueAsNumber : event.currentTarget.value)} />
-                    {/if}
-                    {#if localizedParameterText(spec, 'info', tr)}<small>{localizedParameterText(spec, 'info', tr)}</small>{/if}
-                  </div>
-                {/each}
-              </div>
-
-              <details>
-                <summary>Yue2 ABC conditioning <span>{yue2AbcSpecs.length}</span></summary>
-                <div class="parameter-grid">
-                  {#each yue2AbcSpecs as spec}
-                    <div class:wide={spec.type === 'text'}>
-                      <label for={'param-' + spec.name}>{localizedParameterText(spec, 'label', tr)}</label>
-                      {#if spec.name === 'abc'}
-                        <textarea id={'param-' + spec.name} rows="4"
-                          value={String(advancedValues[spec.name] ?? '')}
-                          placeholder={localizedParameterText(spec, 'placeholder', tr)}
-                          on:input={(event) => setParameterValue(spec, event.currentTarget.value)}></textarea>
-                      {:else}
-                        <input id={'param-' + spec.name} type="text"
-                          value={String(advancedValues[spec.name] ?? '')}
-                          placeholder={localizedParameterText(spec, 'placeholder', tr)}
-                          on:input={(event) => setParameterValue(spec, event.currentTarget.value)} />
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-              </details>
-
-              <details>
-                <summary>Yue2 semantic sampling <span>{yue2SemanticSpecs.length}</span></summary>
-                <div class="parameter-grid">
-                  {#each yue2SemanticSpecs as spec}
-                    <div>
-                      <label for={'param-' + spec.name}>{localizedParameterText(spec, 'label', tr)}</label>
-                      {#if spec.type === 'slider'}
-                        <div class="range">
-                          <input id={'param-' + spec.name} type="range" min={spec.minimum} max={spec.maximum} step={spec.step}
-                            value={Number(advancedValues[spec.name] ?? spec.default)}
-                            on:input={(event) => setParameterValue(spec, event.currentTarget.valueAsNumber)} />
-                          <output>{String(advancedValues[spec.name])}</output>
-                        </div>
-                      {:else}
-                        <input id={'param-' + spec.name} type="number" min={spec.minimum} max={spec.maximum} step={spec.step}
-                          value={String(advancedValues[spec.name] ?? '')}
-                          on:input={(event) => setParameterValue(spec, event.currentTarget.valueAsNumber)} />
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-              </details>
-
-              <details>
-                <summary>Yue2 ABC planner sampling <span>{yue2PlannerSpecs.length}</span></summary>
-                <div class="parameter-grid">
-                  {#each yue2PlannerSpecs as spec}
-                    <div>
-                      <label for={'param-' + spec.name}>{localizedParameterText(spec, 'label', tr)}</label>
-                      {#if spec.type === 'slider'}
-                        <div class="range">
-                          <input id={'param-' + spec.name} type="range" min={spec.minimum} max={spec.maximum} step={spec.step}
-                            value={Number(advancedValues[spec.name] ?? spec.default)}
-                            on:input={(event) => setParameterValue(spec, event.currentTarget.valueAsNumber)} />
-                          <output>{String(advancedValues[spec.name])}</output>
-                        </div>
-                      {:else}
-                        <input id={'param-' + spec.name} type="number" min={spec.minimum} max={spec.maximum} step={spec.step}
-                          value={String(advancedValues[spec.name] ?? '')}
-                          on:input={(event) => setParameterValue(spec, event.currentTarget.valueAsNumber)} />
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-              </details>
-            </div>
+          {#if modelStudioPanel}
+            <svelte:component
+              this={modelStudioPanel}
+              bind:lyrics
+              bind:seed
+              bind:loraUploading
+              busy={running || loadingModel}
+              {paramSpecs}
+              {advancedValues}
+              catalogEntries={activeCatalog}
+              {loadedModels}
+              {server}
+              modelPathFor={selectedModelPath}
+              sessionOptionsFor={mergedSessionOptions}
+              refreshModels={selected.family === 'yue2' && !server?.ui_management
+                ? async () => { loadedModels = await models(); }
+                : refresh}
+              {log}
+              {tr}
+              {localizedParameterText}
+              {setParameterValue} />
           {:else}
             <label for="lyrics">{tr('request.lyrics')} <span>{lyricsRequired ? tr('voice.required') : tr('request.optional')}</span></label>
             <textarea id="lyrics" rows="3" bind:value={lyrics} required={lyricsRequired}
@@ -2416,13 +2321,13 @@
         {/if}
 
         <div class="field-grid">
-          {#if ['tts', 'clon', 'asr', 'gen', 's2s', 'align', 'vdes'].includes(selected.task) && !isYue2}
+          {#if ['tts', 'clon', 'asr', 'gen', 's2s', 'align', 'vdes'].includes(selected.task) && !replacesGenericControls.language}
             <div>
               <label for="language">{tr('request.language')} <span>{tr('request.autoLanguage')}</span></label>
               <input id="language" bind:value={language} placeholder="auto" />
             </div>
           {/if}
-          {#if ['tts', 'clon', 'gen', 's2s', 'vdes'].includes(selected.task) && !isYue2}
+          {#if ['tts', 'clon', 'gen', 's2s', 'vdes'].includes(selected.task) && !replacesGenericControls.seed}
             <div>
               <label for="seed">{tr('request.seed')} <span>{tr('request.randomSeed')}</span></label>
               <input id="seed" type="number" min="-1" max="4294967295" step="1" bind:value={seed} />
@@ -2434,7 +2339,7 @@
               <input id="tokens" type="number" min="1" bind:value={maxTokens} />
             </div>
           {/if}
-          {#if selected.task === 'gen' && !isYue2}
+          {#if selected.task === 'gen' && !replacesGenericControls.duration}
             <div>
               <label for="duration">{tr('request.duration')}{#if allowsAutoDuration} <span>{tr('request.autoDuration')}</span>{/if}</label>
               <input id="duration" type="number" min={allowsAutoDuration ? -1 : 1} step="0.1" value={duration}
@@ -2505,49 +2410,58 @@
               <div class="quick-voice-note">
                 {tr('voice.bundledNote')}
               </div>
-              <MediaPreview src={quickStartVoicePreview} name={quickStartVoice} kind="audio" label={tr('file.preview')} />
+              {#if quickStartVoicePreview}
+                <MediaPreview src={quickStartVoicePreview} name={quickStartVoice} kind="audio" label={tr('file.preview')} />
+              {/if}
             {/if}
           {/if}
-          <div class="reference-input-grid">
-            <div>
-              <label for="voice">{tr('voice.reference')} <span>{referenceVoiceRequired ? tr('voice.required') : tr('voice.optional')}</span></label>
-              <input id="voice" class="file file-native" type="file" accept="audio/*"
-                bind:this={voiceInput}
-                on:change={(event) => chooseVoiceReference(event.currentTarget.files?.[0] || null)} />
-              <label class="file-picker" for="voice"><strong>{tr('file.choose')}</strong><span>{voiceFile?.name || tr('file.none')}</span></label>
+          {#if !usesBuiltInVoiceSelector || !quickStartVoice}
+            <div class="reference-input-grid">
+              <div>
+                <label for="voice">{tr('voice.reference')} <span>{referenceVoiceRequired ? tr('voice.required') : tr('voice.optional')}</span></label>
+                <input id="voice" class="file file-native" type="file" accept="audio/*"
+                  bind:this={voiceInput}
+                  on:change={(event) => chooseVoiceReference(event.currentTarget.files?.[0] || null)} />
+                <label class="file-picker" for="voice"><strong>{tr('file.choose')}</strong><span>{voiceFile?.name || tr('file.none')}</span></label>
+              </div>
+              <div>
+                <label for="reference-file">{tr('voice.referenceText')} <span>.txt</span></label>
+                <input id="reference-file" class="file file-native" type="file" accept=".txt,text/plain"
+                  bind:this={referenceTextInput}
+                  on:change={(event) => chooseReferenceText(event.currentTarget.files?.[0] || null)} />
+                <label class="file-picker" for="reference-file"><strong>{tr('file.choose')}</strong><span>{referenceTextFile?.name || tr('file.none')}</span></label>
+              </div>
             </div>
-            <div>
-              <label for="reference-file">{tr('voice.referenceText')} <span>.txt</span></label>
-              <input id="reference-file" class="file file-native" type="file" accept=".txt,text/plain"
-                bind:this={referenceTextInput}
-                on:change={(event) => chooseReferenceText(event.currentTarget.files?.[0] || null)} />
-              <label class="file-picker" for="reference-file"><strong>{tr('file.choose')}</strong><span>{referenceTextFile?.name || tr('file.none')}</span></label>
+          {/if}
+          {#if !usesBuiltInVoiceSelector || !quickStartVoice}
+            <div class="media-actions">
+              {#if recordingTarget === 'voice'}
+                <button class="danger" type="button" on:click={stopRecording}>{tr('request.stopRecording')}</button>
+                <span class="recording-dot">{tr('voice.recording')}</span>
+              {:else}
+                <button type="button" disabled={Boolean(recorder) || liveRecording}
+                  on:click={() => startRecording('voice')}>{tr('request.recordMicrophone')}</button>
+                <button type="button"
+                  disabled={!quickStartVoice && !savedVoiceId && !voiceFile && !referenceTextFile && !referenceText.trim()}
+                  on:click={clearVoiceReference}>Clear reference</button>
+                {#if voiceFile}<span>{voiceFile.name}</span>{/if}
+              {/if}
             </div>
-          </div>
-          <div class="media-actions">
-            {#if recordingTarget === 'voice'}
-              <button class="danger" type="button" on:click={stopRecording}>{tr('request.stopRecording')}</button>
-              <span class="recording-dot">{tr('voice.recording')}</span>
-            {:else}
-              <button type="button" disabled={Boolean(recorder) || liveRecording}
-                on:click={() => startRecording('voice')}>{tr('request.recordMicrophone')}</button>
-              <button type="button"
-                disabled={!quickStartVoice && !savedVoiceId && !voiceFile && !referenceTextFile && !referenceText.trim()}
-                on:click={clearVoiceReference}>Clear reference</button>
-              {#if voiceFile}<span>{voiceFile.name}</span>{/if}
-            {/if}
-          </div>
-          <MediaPreview file={voiceFile} kind="audio" label={tr('file.preview')} />
-          <label for="reference">{tr('voice.transcript')}
-            <span>{referenceTextRequired ? tr('voice.requiredClone') : tr('voice.recommendedClone')}</span>
-          </label>
-          <textarea id="reference" rows="2" bind:value={referenceText}
-            placeholder={tr('voice.transcriptPlaceholder')}></textarea>
+          {/if}
+          {#if !usesBuiltInVoiceSelector || !quickStartVoice}
+            <MediaPreview file={voiceFile} kind="audio" label={tr('file.preview')} />
+            <label for="reference">{tr('voice.transcript')}
+              <span>{referenceTextRequired ? tr('voice.requiredClone') : tr('voice.recommendedClone')}</span>
+            </label>
+            <textarea id="reference" rows="2" bind:value={referenceText}
+              placeholder={tr('voice.transcriptPlaceholder')}></textarea>
+          {/if}
           <!--
             Saved voices keep a named reference recording and transcript for reuse. They are persisted only
             in this browser's IndexedDB, are never uploaded until the user runs a request, do not sync to
             another browser/device, and are removed if this site's browser data is cleared.
           -->
+          {#if !usesBuiltInVoiceSelector || !quickStartVoice}
           <div class="voice-library">
             <div>
               <label for="saved-voice">{tr('voice.saved')} <span>{tr('voice.browserOnly')}</span></label>
@@ -2567,6 +2481,7 @@
                 on:click={removeCurrentVoice}>{tr('common.delete')}</button>
             </div>
           </div>
+          {/if}
         {/if}
 
         {#if usesVibeVoiceSpeakerFiles}
@@ -2594,7 +2509,7 @@
           </div>
         {/if}
 
-        {#if paramSpecs.length && !isYue2}
+        {#if paramSpecs.length && !replacesGenericControls.params}
           <details>
             <summary>{tr('options.modelParameters')} <span>{paramSpecs.length}</span></summary>
             <div class="parameter-grid">
@@ -2635,7 +2550,7 @@
           </details>
         {/if}
 
-        {#if !isYue2}
+        {#if !replacesGenericControls.advancedJson}
           <details>
             <summary>{tr('options.additional')} <span>JSON</span></summary>
             <textarea class="code" rows="3" bind:value={advancedJson}></textarea>
@@ -2643,7 +2558,7 @@
         {/if}
 
         <div class="runbar">
-          <button class="run" disabled={!selectedId || running || (!isLoaded && installed === false)} on:click={run}
+          <button class="run" disabled={!selectedId || running || (usesYue2Request && loraUploading) || (!isLoaded && installed === false)} on:click={run}
             title={!selectedId ? 'Choose an installed model first' : !isLoaded && installed === false ? 'Install this model from the Models tab first' : ''}>
             <span>{running ? tr('run.working') : tr('run.run')}</span>
             <kbd>Ctrl ↵</kbd>

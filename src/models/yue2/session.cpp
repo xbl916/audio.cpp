@@ -2,6 +2,7 @@
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/core/attention_fallback.h"
 #include "engine/framework/io/filesystem.h"
 #include "engine/framework/runtime/options.h"
 
@@ -44,6 +45,13 @@ engine::assets::TensorStorageType parse_weight_type(
             assets::TensorStorageType::Q4_0,
             assets::TensorStorageType::Q4_K,
         });
+}
+
+core::AttentionPreference attention_preference_from_options(const runtime::SessionOptions & options) {
+    if (const auto value = runtime::find_option(options.options, {"yue2.attention"})) {
+        return core::parse_attention_preference(*value, "yue2.attention");
+    }
+    return core::AttentionPreference::Auto;
 }
 
 std::filesystem::path resolve_component_gguf_path(
@@ -105,6 +113,14 @@ std::shared_ptr<const Yue2Assets> select_component_assets(
         resolve_component_gguf_path(*base, "yue2.vae_gguf", vae_gguf),
         "vae_weights");
     validate_component_anchors(*selected);
+    if (const auto path = runtime::find_option(options, {"yue2.lora"}); path && !path->empty()) {
+        auto adapter_path = std::filesystem::u8path(*path);
+        if (adapter_path.is_relative()) adapter_path = selected->model_root / adapter_path;
+        selected->model_weights = make_yue2_lora_source(
+            selected->model_weights, adapter_path,
+            runtime::parse_finite_float_option(options, {"yue2.lora_scale"}).value_or(1.0F),
+            selected->config.model.layers);
+    }
     return selected;
 }
 
@@ -161,14 +177,16 @@ runtime::ModelCliInterface yue2_cli_interface() {
         {"abc", "string", "ABC score conditioning text.", false},
         {"abc_file", "path", "Path to ABC score conditioning text.", false},
         {"cot", "off|melody|full", "Planning mode.", false, "off"},
-        {"seed", "int", "Generation seed.", false, "0"},
-        {"cfg_scale", "float", "Classifier-free guidance scale.", false, "1.0", "0.0", "20.0"},
-        {"num_inference_steps", "int", "NAR ODE steps.", false, "10", "1"},
+        {"seed", "int", "Generation seed.", false, "1234"},
+        {"guidance_scale", "float", "Classifier-free guidance scale (legacy alias: cfg_scale).", false, "1.0", "0.0", "20.0"},
+        {"num_inference_steps", "int", "NAR ODE steps.", false, "8", "1"},
     };
     out.session_options = {
         {"yue2.ar_device", "int", "AR CUDA device index; -1 inherits the session device.", false, "-1", "-1"},
         {"yue2.nar_device", "int", "NAR CUDA device index; -1 inherits the session device.", false, "-1", "-1"},
         {"yue2.vae_device", "int", "VAE CUDA device index; -1 inherits the session device.", false, "-1", "-1"},
+        {"yue2.lora", "path", "Unfused AR LoRA safetensors file; relative paths use the model root."},
+        {"yue2.lora_scale", "float", "AR LoRA delta scale; zero disables the adapter.", false, "1.0"},
         {"yue2.model_gguf", "string", "Yue2 main AR/NAR component GGUF file relative to the model root.", false, "yue2-3b-q8_0.gguf"},
         {"yue2.vae_gguf", "string", "Yue2 VAE component GGUF file relative to the model root.", false, "yue2-vae-f16.gguf"},
         {"yue2.model_weight_type", "native|f32|f16|bf16|q8_0|q4_0|q4_k", "Yue2 main model weight storage type.", false, "native"},
@@ -179,6 +197,7 @@ runtime::ModelCliInterface yue2_cli_interface() {
         {"yue2.ar_decode_graph_arena_mb", "int", "AR one-token decode graph arena size in MiB.", false, "1536", "1"},
         {"yue2.nar_graph_arena_mb", "int", "NAR acoustic flow graph arena size in MiB.", false, "6144", "1"},
         {"yue2.vae_graph_arena_mb", "int", "VAE decode graph arena size in MiB.", false, "1536", "1"},
+        {"yue2.attention", "auto|flash|eager", "NAR acoustic-flow attention lowering; auto uses flash except on CUDA sm70 (no kernel) and Intel Vulkan (eager measured faster).", false, "auto"},
     };
     return out;
 }
@@ -206,7 +225,8 @@ Yue2Session::Yue2Session(
         runtime::parse_size_mb_option(options.options, {"yue2.ar_decode_graph_arena_mb"}, 1536ull * 1024ull * 1024ull),
         runtime::parse_size_mb_option(options.options, {"yue2.nar_graph_arena_mb"}, 6144ull * 1024ull * 1024ull),
         runtime::parse_size_mb_option(options.options, {"yue2.vae_graph_arena_mb"}, 1536ull * 1024ull * 1024ull),
-        parse_yue2_device_placement(options.options));
+        parse_yue2_device_placement(options.options),
+        attention_preference_from_options(options));
 }
 
 Yue2Session::~Yue2Session() = default;
@@ -235,7 +255,21 @@ runtime::TaskResult Yue2Session::run(const runtime::TaskRequest & request) {
     const auto wall_start = Clock::now();
     const auto parsed = parse_yue2_request(request, assets_->config.generation);
     runtime::TaskResult result;
-    result.audio_output = pipeline_->run(parsed);
+    auto run_result = pipeline_->run(parsed);
+    result.audio_output = std::move(run_result.audio);
+    if (!run_result.plan_abc_text.empty()) {
+        result.output_artifacts.push_back(runtime::make_text_artifact(
+            runtime::ArtifactKind::Custom,
+            "score",
+            run_result.plan_abc_text,
+            {
+                {"mime", "text/vnd.abc"},
+                {"format", "abc"},
+                {"extension", "abc"},
+                {"source", "generated"},
+                {"truncated", run_result.plan_abc_truncated ? "true" : "false"},
+            }));
+    }
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
     return result;
 }

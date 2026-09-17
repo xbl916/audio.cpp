@@ -431,8 +431,8 @@ int main() {
                 "an over-long chunk header line must be rejected: " + reply);
     }
 
-    // Every other endpoint must be untouched: a chunked request elsewhere still
-    // goes through the ordinary buffered path, with no body stream published.
+    // Other endpoints decode chunked requests into the ordinary buffered body,
+    // with no incremental body stream published.
     {
         const socket_t handle = connect_to_server();
         send_raw(handle, headers_for("/v1/audio/speech", true));
@@ -442,14 +442,11 @@ int main() {
         require(
             contains(reply, "\"stream\":false"),
             "only the live endpoint may consume an incremental body: " + reply);
-        // Pins pre-existing behaviour rather than endorsing it: the buffered path
-        // sizes the body from Content-Length, which a chunked request does not send,
-        // so it has always yielded an empty body there. Asserted so that a future
-        // change to chunked handling elsewhere is a deliberate one, and to show this
-        // change did not introduce it.
+        // The buffered path removes chunk framing and retains the payload even
+        // when Content-Length is absent.
         require(
-            contains(reply, "\"buffered\":0"),
-            "chunked bodies on other routes must keep their existing handling: " + reply);
+            contains(reply, "\"buffered\":4"),
+            "chunked bodies on other routes must retain their decoded payload: " + reply);
     }
 
     // Limits are resolved per request, not compiled in. The same 2000-byte chunk is

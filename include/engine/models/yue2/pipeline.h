@@ -2,6 +2,7 @@
 
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/codecs/oobleck_audio_vae_runtime.h"
+#include "engine/framework/core/attention_fallback.h"
 #include "engine/framework/core/execution_context.h"
 #include "engine/framework/runtime/session.h"
 #include "engine/models/yue2/assets.h"
@@ -10,9 +11,16 @@
 #include "engine/models/yue2/tokenizer_text.h"
 
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace engine::models::yue2 {
+
+struct Yue2RunResult {
+    runtime::AudioBuffer audio;
+    std::string plan_abc_text;
+    bool plan_abc_truncated = false;
+};
 
 class Yue2PipelineRuntime {
 public:
@@ -27,7 +35,8 @@ public:
         size_t ar_decode_graph_arena_bytes,
         size_t nar_graph_arena_bytes,
         size_t vae_graph_arena_bytes,
-        Yue2DevicePlacement devices = {});
+        Yue2DevicePlacement devices = {},
+        core::AttentionPreference attention_preference = core::AttentionPreference::Auto);
     ~Yue2PipelineRuntime();
 
     Yue2Plan plan(const Yue2Request & request);
@@ -37,7 +46,7 @@ public:
         const Yue2GenerationConfig & generation,
         uint64_t seed);
     runtime::AudioBuffer decode_audio(const std::vector<float> & latents, int64_t frames);
-    runtime::AudioBuffer run(const Yue2Request & request);
+    Yue2RunResult run(const Yue2Request & request);
     void release_runtime_graphs();
 
 private:

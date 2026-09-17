@@ -22,7 +22,7 @@ Stay with the rhythm, let it carry us home.
 Sing with the sunrise, we are never alone." \
   --request-option style="English, indie pop, bright acoustic guitar, soft drums, warm lead vocal, polished demo mix" \
   --request-option cot=off \
-  --seed 831001 \
+  --seed 1234 \
   --out yue2.wav \
   --log
 ```
@@ -62,7 +62,7 @@ Soft morning light is touching the window.
 Stay with the rhythm, let it carry us home." \
   --request-option style="English, pop rock, bright guitars, clean drums, warm vocal" \
   --request-option cot=off \
-  --seed 831001 \
+  --seed 1234 \
   --out yue2-bf16.wav \
   --log
 ```
@@ -138,6 +138,37 @@ cmake --build <build-dir> --target yue2_device_placement_test
 The test requires CUDA devices 0 and 1, copies synthetic prefix data in both
 directions, and does not load a model. Ordinary CTest runs use CPU only.
 
+## AR LoRA
+
+Load an unfused YuE2 AR adapter with session options:
+
+```bash
+--session-option yue2.lora=/path/to/ar_lora_inst_v3abc.safetensors \
+--session-option yue2.lora_scale=1.0 \
+--request-option cot=full
+```
+
+Both FP32 and BF16 adapter files are supported. Use the standard A/B files from
+[the instrumental adapter repository](https://huggingface.co/Mothersuperior/YuE2-instrumental-cot-full-loras),
+not its ComfyUI fused file. NAR adapters are not supported by this option.
+Relative adapter paths resolve under the model root. Reload the session after
+changing the adapter or scale; `0` disables it. With no adapter, weight loading
+and generation are unchanged.
+
+The adapter modifies AR attention and MLP projections at load time, using
+`BF16(W + BF16(scale * (B @ A)))`. There is no extra alpha/rank scaling or
+per-token adapter computation. NAR and VAE weights are unchanged.
+Merged AR tensors are cached in CPU memory in their upload dtype for the session,
+so later requests skip merging. Only one dtype per adapted tensor is retained;
+unloading the session frees the cache. AR weights are still released from VRAM
+before VAE decoding.
+Use the BF16 main GGUF for the closest match to the original weights. Loading
+onto Q8/Q4 bases merges into dequantized weights and requantizes the result;
+it is not equivalent to merging into the original BF16 model first.
+
+For this instrumental adapter, use `cot=full`, instrument/style tags in `style`,
+and `[instrumental]` or section tags in `lyrics`. Its license is CC BY-NC 4.0.
+
 ## ABC Conditioning
 
 Use `cot=melody` or `cot=full` to run the symbolic route. External ABC requires
@@ -155,12 +186,36 @@ Write the melody over this score." \
   --request-option style="English, folk pop, acoustic guitar, steady drums" \
   --request-option cot=melody \
   --request-option abc_file=/path/to/score.abc \
-  --seed 831001 \
+  --seed 1234 \
   --out yue2-abc.wav \
   --log
 ```
 
 Inline ABC can be passed with `--request-option abc=<abc text>`.
+
+## Generated ABC Export
+
+When the model generates its own plan (`cot=melody` or `cot=full` with no
+external `abc` / `abc_file`), the decoded ABC score is attached to the result
+as a `score` artifact (`text/vnd.abc`). The WebUI shows a Save ABC download in
+the result panel, and the CLI writes `score.abc` when `--out-dir` is set:
+
+```bash
+./build/debug/bin/audiocpp_cli \
+  --task gen \
+  --family yue2 \
+  --model models/Yue2-3B-GGUF \
+  --backend cuda \
+  --threads 8 \
+  --lyrics "..." \
+  --request-option style="English, folk pop" \
+  --request-option cot=full \
+  --seed 1234 \
+  --out yue2.wav \
+  --out-dir yue2_out \
+  --log
+# -> yue2_out/score.abc
+```
 
 ## Request Options
 
@@ -172,11 +227,10 @@ Inline ABC can be passed with `--request-option abc=<abc text>`.
 | `--request-option cot=<mode>` | `off`, `melody`, `full` | `full` | Symbolic planning route. |
 | `--request-option abc=<text>` | ABC text | empty | Inline ABC score; requires `cot=melody` or `cot=full`. |
 | `--request-option abc_file=<path>` | path | empty | ABC score file; requires `cot=melody` or `cot=full`. |
-| `--request-option semantic_codes_file=<path>` | raw int32 file | empty | Teacher-forced semantic codec IDs for parity/debug runs. |
-| `--request-option nar_noise_file=<path>` | raw float32 file | empty | Teacher-forced NAR noise rows with 64 columns for parity/debug runs. |
-| `--request-option cfg_scale=<f>` | `0..20` | `1.01` for `cot=off`, otherwise `1.0` | Semantic classifier-free guidance scale. |
-| `--request-option num_inference_steps=<n>` | integer > 0 | `32` | NAR midpoint ODE steps. |
-| `--seed <n>` | integer in `[0, 2^63)` | `831001` | Generation seed. Equivalent to `--request-option seed=<n>`. |
+| `--request-option nar_noise_file=<path>` | raw float32 file | empty | Provide a noise file for NAR generation, shaped `[frames,64]`. |
+| `--request-option guidance_scale=<f>` | `0..20` | `1.01` for `cot=off`, otherwise `1.0` | Semantic classifier-free guidance scale. Legacy alias: `cfg_scale`. |
+| `--request-option num_inference_steps=<n>` | integer > 0 | `8` | NAR midpoint ODE steps. |
+| `--seed <n>` | integer in `[0, 2^63)` | `1234` | Generation seed. Equivalent to `--request-option seed=<n>`. |
 
 ## Sampling Options
 
@@ -203,6 +257,8 @@ Inline ABC can be passed with `--request-option abc=<abc text>`.
 |---|---|---:|---|
 | `--session-option yue2.model_gguf=<file>` | relative GGUF path | `yue2-3b-q8_0.gguf` | Main AR/NAR component. |
 | `--session-option yue2.vae_gguf=<file>` | relative GGUF path | `yue2-vae-f16.gguf` | VAE component. |
+| `--session-option yue2.lora=<file>` | safetensors path | none | Unfused AR adapter; relative paths use the model root. |
+| `--session-option yue2.lora_scale=<float>` | finite float | `1.0` | Adapter delta scale; `0` disables it. |
 | `--session-option yue2.weight_type=<type>` | `native`, `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_k` | `native` | Shared weight storage fallback for the main model and VAE. |
 | `--session-option yue2.model_weight_type=<type>` | `native`, `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_k` | `native` | Main model weight storage override. |
 | `--session-option yue2.vae_weight_type=<type>` | `native`, `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_k` | `native` | VAE weight storage override. |
@@ -212,3 +268,4 @@ Inline ABC can be passed with `--request-option abc=<abc text>`.
 | `--session-option yue2.ar_decode_graph_arena_mb=<n>` | MiB integer >= 1 | `1536` | AR one-token decode graph arena size. |
 | `--session-option yue2.nar_graph_arena_mb=<n>` | MiB integer >= 1 | `6144` | NAR acoustic flow graph arena size. |
 | `--session-option yue2.vae_graph_arena_mb=<n>` | MiB integer >= 1 | `1536` | VAE decode graph arena size. |
+| `--session-option yue2.attention=<mode>` | `auto`, `flash`, `eager` | `auto` | NAR acoustic-flow attention kernel. `auto` uses flash, except on Volta/Turing CUDA GPUs (missing MMA kernels) and Intel Vulkan GPUs (eager measured 2.2x faster) where it uses eager; explicit `flash` / `eager` override the probe. The AR decode path always uses flash. |
