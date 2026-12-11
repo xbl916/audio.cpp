@@ -26,7 +26,7 @@ production-graph debug taps are deliberately avoided here):
    per-layer function — see `encoder.h`), invoked once in a small isolated
    graph, fed NeMo's own captured `pre_encode`/`pos_emb` for layer 0 and the
    real layer-0 weights.
-3. `enc_out` — `ParakeetEncoderRuntime::encode(...)`, straight through the
+3. `enc_out` — `ParakeetFastConformerEncoderRuntime::encode(...)`, straight through the
    real, unmodified full-encoder entry point (all 24 layers + positional
    encoding, one large production graph).
 
@@ -74,7 +74,7 @@ The first run downloads the `nvidia/parakeet-tdt-0.6b-v3` NeMo checkpoint
 ```
 # 1. NeMo reference dump
 /tmp/parakeet_parity_venv/bin/python3 tests/parakeet_tdt/parity/dump_nemo_reference.py \
-    --audio tests/parakeet_tdt/assets/2086-149220-0033.wav \
+    --audio assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav \
     --output-dir /tmp/parakeet_nemo_dump
 
 # 2. C++ dump (accepts the installed safetensors directory or standalone GGUF).
@@ -84,12 +84,12 @@ The first run downloads the `nvidia/parakeet-tdt-0.6b-v3` NeMo checkpoint
 #    the encoder's relative-position self-attention onto
 #    ggml_flash_attn_ext_with_bias_mask instead of the default explicit
 #    QK^T + soft_max_ext path — see the Performance section in
-#    docs/community_models/parakeet_tdt.md for measured numbers (and why it's
+#    docs/models/parakeet_tdt.md for measured numbers (and why it's
 #    not the default despite being numerically validated: it measured
 #    slower, not faster, on the hardware tested).
 build/<preset>/bin/parakeet_parity_dump \
     --model models/parakeet-tdt-0.6b-v3 \
-    --audio tests/parakeet_tdt/assets/2086-149220-0033.wav \
+    --audio assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav \
     --nemo-dir /tmp/parakeet_nemo_dump \
     --output-dir /tmp/parakeet_cpp_dump \
     --matmul-weight-type native \

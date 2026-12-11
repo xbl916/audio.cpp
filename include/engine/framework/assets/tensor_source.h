@@ -16,6 +16,12 @@
 
 namespace engine::assets {
 
+// Existing loaders remain unsynchronized. Model adapters explicitly opt in before
+// sharing a source across sessions; the policy is fixed at source construction.
+struct TensorSourceOptions {
+    bool synchronized_access = false;
+};
+
 enum class TensorStorageType {
     Native,
     F32,
@@ -32,6 +38,16 @@ enum class TensorStorageType {
     Q5_K,
     Q6_K,
     Q8_0,
+    NVFP4,
+    // drama3-small: i-quants (routed expert banks).
+    IQ2_XXS,
+    IQ2_XS,
+    IQ2_S,
+    IQ3_XXS,
+    IQ3_S,
+    IQ4_NL,
+    IQ4_XS,
+    TQ2_1,
 };
 
 struct TensorMetadata {
@@ -62,6 +78,10 @@ public:
 
     [[nodiscard]] virtual const std::filesystem::path & source_path() const noexcept = 0;
     [[nodiscard]] virtual bool has_tensor(std::string_view name) const noexcept = 0;
+    // The name under which the file at source_path() holds exactly the bytes this source loads for `name` (no weight
+    // adapter, merge, conversion or other change in between), or nullopt: then the file must not be read in its place.
+    // Sources that cannot say, and wrappers that change tensors, return nullopt; mapped loading (moe_cpu_expert_mmap) relies on it.
+    [[nodiscard]] virtual std::optional<std::string> file_tensor_name(std::string_view) const { return std::nullopt; }
     [[nodiscard]] virtual TensorMetadata require_metadata(std::string_view name) const = 0;
     [[nodiscard]] virtual std::vector<TensorMetadata> tensors() const = 0;
     virtual void release_storage() const {}
@@ -155,6 +175,13 @@ void set_backend_tensor_from_f32_parallel(
     ggml_type type,
     std::vector<std::byte> * retained_bytes = nullptr);
 std::shared_ptr<const TensorSource> open_tensor_source(const std::filesystem::path & path);
+// Finds a logical checkpoint by stem, preferring safetensors over PyTorch and GGUF.
+std::optional<std::filesystem::path> find_tensor_file(
+    const std::filesystem::path & directory, std::string_view stem);
+std::shared_ptr<const TensorSource> open_tensor_source(
+    const std::filesystem::path & path, TensorSourceOptions options);
+std::shared_ptr<const TensorSource> open_tensor_source(
+    const std::filesystem::path & path, std::string_view tensor_prefix, TensorSourceOptions options);
 std::shared_ptr<const TensorSource> open_tensor_source(
     const std::filesystem::path & path,
     std::string_view tensor_prefix);
@@ -180,11 +207,16 @@ struct GgufTensorTypeOverride {
     std::string pattern;
     TensorStorageType storage_type = TensorStorageType::Native;
 };
+struct WeightAdapter;
+enum class WeightMergeMode;
 struct GgufConversionOptions {
     std::optional<TensorStorageType> bnb_nf4_type;
     std::vector<std::string> excluded_tensor_prefixes;
     std::vector<GgufTensorTypeOverride> type_overrides;
     std::vector<std::string> folded_weight_norm_patterns;
+    // Bound tensor names; applied before conversion and quantization.
+    std::shared_ptr<const WeightAdapter> weight_adapter;
+    std::optional<WeightMergeMode> weight_adapter_merge_mode;
 };
 void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & inputs,
                                     const std::filesystem::path & output_path, TensorStorageType weight_type,
@@ -223,5 +255,8 @@ std::vector<std::filesystem::path> indexed_tensor_source_shard_paths(const std::
     const std::filesystem::path & model_root);
 std::shared_ptr<const TensorSource> open_indexed_tensor_source(const std::filesystem::path & index_path,
     const std::filesystem::path & model_root);
+std::shared_ptr<const TensorSource> open_indexed_tensor_source(
+    const std::filesystem::path & index_path, const std::filesystem::path & model_root,
+    TensorSourceOptions options);
 
 }  // namespace engine::assets

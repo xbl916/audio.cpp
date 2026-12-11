@@ -10,6 +10,7 @@ const core::ModulePortSpec kLinearInputs[] = {
     {"input", core::PortKind::Activation, false},
     {"weight", core::PortKind::Parameter, false},
     {"bias", core::PortKind::Parameter, true},
+    {"input_factor", core::PortKind::Parameter, true},
 };
 
 const core::ModulePortSpec kLinearOutputs[] = {
@@ -20,7 +21,7 @@ const core::ModuleSchema kLinearSchema = {
     "Linear",
     "nn.primitive",
     kLinearInputs,
-    3,
+    4,
     kLinearOutputs,
     1,
     "Applies an affine projection over the last logical dimension.",
@@ -80,28 +81,55 @@ core::TensorValue LinearModule::build(
 
     core::validate_rank_between(input, 1, core::kMaxTensorRank, "input");
     core::validate_last_dim(input, config_.in_features, "input");
+    if (weights.input_factor) {
+        core::validate_rank_between(*weights.input_factor, 2, 2, "input_factor");
+        const auto rank = weights.input_factor->shape.at(0);
+        auto input_config = config_;
+        input_config.out_features = rank;
+        input_config.use_bias = false;
+        const auto intermediate = LinearModule(input_config)
+            .build(ctx, input, {*weights.input_factor, std::nullopt});
+        auto output_config = config_;
+        output_config.in_features = rank;
+        return LinearModule(output_config).build(ctx, intermediate, {weights.weight, weights.bias});
+    }
     validate_weight_shape(config_, weights);
-
+    if (config_.cuda_f16_output && (ctx.backend_type != core::BackendType::Cuda ||
+            input.type != GGML_TYPE_F16 || weights.weight.type != GGML_TYPE_F16 ||
+            config_.precision != GGML_PREC_DEFAULT || config_.cuda_nvfp4_f16_activation_lowering)) {
+        throw std::runtime_error("FP16 linear output requires CUDA, FP16 operands, and default precision");
+    }
     const core::TensorValue contiguous_input = core::ensure_backend_addressable_layout(ctx, input);
 
     const core::TensorShape matrix_input_shape = flatten_to_matrix_shape(contiguous_input.shape);
     core::TensorValue matrix_input = core::reshape_tensor(ctx, contiguous_input, matrix_input_shape);
 
-    ggml_tensor * projected_raw = ggml_mul_mat(ctx.ggml, weights.weight.tensor, matrix_input.tensor);
+    ggml_tensor * projected_raw = config_.cuda_f16_output
+        ? ggml_mul_mat_f16(ctx.ggml, weights.weight.tensor, matrix_input.tensor)
+        : ggml_mul_mat(ctx.ggml, weights.weight.tensor, matrix_input.tensor);
     if (config_.precision != GGML_PREC_DEFAULT) {
         ggml_mul_mat_set_prec(projected_raw, config_.precision);
+    }
+    if (config_.cuda_nvfp4_f16_activation_lowering) {
+        ggml_mul_mat_set_lowering(projected_raw, GGML_MUL_MAT_LOWERING_CUDA_NVFP4_F16_ACTIVATION);
+    }
+    if (config_.vulkan_f32_activation_lowering) {
+        ggml_mul_mat_set_lowering(projected_raw, GGML_MUL_MAT_LOWERING_VULKAN_F32_INPUTS);
+    }
+    if (config_.metal_f32_activation_lowering) {
+        ggml_mul_mat_set_lowering(projected_raw, GGML_MUL_MAT_LOWERING_METAL_F32_INPUTS);
     }
     core::TensorValue projected = core::wrap_tensor(
         projected_raw,
         core::TensorShape::from_dims({matrix_input_shape.at(0), config_.out_features}),
-        GGML_TYPE_F32);
-
+        config_.cuda_f16_output ? GGML_TYPE_F16 : GGML_TYPE_F32);
     if (config_.use_bias) {
-        ggml_tensor * biased_raw = ggml_add(ctx.ggml, projected.tensor, weights.bias->tensor);
+        ggml_tensor * bias = config_.cuda_f16_output
+            ? ggml_cast(ctx.ggml, weights.bias->tensor, GGML_TYPE_F16) : weights.bias->tensor;
+        ggml_tensor * biased_raw = ggml_add(ctx.ggml, projected.tensor, bias);
         projected = core::wrap_tensor(
-            biased_raw,
-            core::TensorShape::from_dims({matrix_input_shape.at(0), config_.out_features}),
-            GGML_TYPE_F32);
+            biased_raw, projected.shape,
+            config_.cuda_f16_output ? GGML_TYPE_F16 : GGML_TYPE_F32);
     }
 
     return core::reshape_tensor(ctx, projected, input.shape.with_last_dim(config_.out_features));

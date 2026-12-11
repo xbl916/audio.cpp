@@ -1,7 +1,6 @@
 #include "engine/models/stable_audio/loader.h"
 
 #include "engine/framework/model_spec/package.h"
-#include "engine/models/stable_audio/foundation/session.h"
 #include "engine/models/stable_audio/session.h"
 
 #include <stdexcept>
@@ -13,9 +12,6 @@ namespace {
 
 std::string variant(const StableAudioAssets & assets) {
     const auto name = assets.resources.model_root().filename().string();
-    if (assets.config.stable_audio_open_v1) {
-        return name.empty() ? "foundation-1" : name;
-    }
     if (name.rfind("stable-audio-3-", 0) == 0) {
         return name.substr(std::string("stable-audio-3-").size());
     }
@@ -26,9 +22,7 @@ runtime::ModelMetadata metadata(const StableAudioAssets & assets) {
     runtime::ModelMetadata out;
     out.family = "stable_audio";
     out.variant = variant(assets);
-    out.description = assets.config.stable_audio_open_v1
-        ? "Stable Audio Foundation loaded from local safetensors and config-declared T5Base prompt encoder assets."
-        : "Stable Audio 3 loaded from local safetensors and config-declared prompt encoder assets.";
+    out.description = "Stable Audio 3 loaded from local safetensors and config-declared prompt encoder assets.";
     return out;
 }
 
@@ -44,26 +38,26 @@ runtime::CapabilitySet capabilities(const StableAudioAssets &) {
 runtime::ModelCliInterface cli(const StableAudioAssets &) {
     runtime::ModelCliInterface out;
     out.request_options = {
-        {"duration_seconds", "seconds[,seconds...]", "Target duration per prompt."},
-        {"num_inference_steps", "n", "RF diffusion steps."},
-        {"guidance_scale", "float", "Classifier-free guidance scale."},
-        {"sampler", "pingpong|euler|dpmpp-2m|dpmpp-3m-sde", "Diffusion sampler."},
-        {"apg_scale", "float", "Adaptive projected guidance scale."},
-        {"negative_prompt", "text", "Negative prompt text."},
-        {"batch_size", "n", "Prompt batch size."},
-        {"duration_padding_seconds", "seconds", "Extra generated padding before truncation."},
-        {"truncate_output_to_duration", "bool", "Trim decoded audio to requested duration."},
-        {"chunked_decode", "bool", "Decode the vocoder in chunks."},
-        {"init_noise_level", "float", "Strength for audio-conditioned generation."},
-        {"audio_input_kind", "init_audio|inpaint_audio", "How to use request audio input."},
-        {"inpaint_mask_start_seconds", "seconds[,seconds...]", "Inpaint region start times."},
-        {"inpaint_mask_end_seconds", "seconds[,seconds...]", "Inpaint region end times."},
-        {"seed", "n", "Torch RNG seed."},
+        {"duration_sec", "float", "Positive duration in seconds; batch requests also accept a comma-separated string matching the prompt count, not a JSON array. Default: 120.", false, "120"},
+        {"num_inference_steps", "int", "Diffusion steps. Default: 8.", false, "8", "1"},
+        {"guidance_scale", "float", "Classifier-free guidance scale. Default: 1.", false, "1"},
+        {"sampler_mode", "pingpong|euler", "Stable Audio 3 diffusion sampler."},
+        {"apg_scale", "float", "Adaptive projected guidance scale. Default: 1.", false, "1"},
+        {"negative_prompt", "string", "Negative prompt; pipe separates batch prompts."},
+        {"batch_size", "int", "Prompt batch size. Default: 1.", false, "1", "1"},
+        {"duration_padding_sec", "float", "Generated padding before truncation. Default: 6.", false, "6", "0"},
+        {"truncate_output_to_duration", "bool", "Trim decoded audio to requested duration. Default: true.", false, "true"},
+        {"chunked_decode", "bool", "Decode audio in chunks. Default: true.", false, "true"},
+        {"init_noise_level", "float", "Audio-conditioned generation strength in [0, 1]. Default: 1.", false, "1", "0", "1"},
+        {"audio_input_kind", "init_audio|inpaint_audio", "How to use audio_input. Default: init_audio.", false, "init_audio"},
+        {"inpaint_mask_start_sec", "string", "Comma-separated inpaint region starts in seconds."},
+        {"inpaint_mask_end_sec", "string", "Comma-separated inpaint region ends in seconds."},
+        {"seed", "int", "Sampling seed; omitted chooses a random seed.", false, std::nullopt, "0"},
+        {"prompt", "string", "Fallback text prompt when text_input is absent; pipe separates batch prompts."},
     };
     out.session_options = {
-        {"stable_audio.max_batch", "n", "Maximum prompt batch size; default 1."},
-        {"stable_audio.weight_type", "native|f32|f16|bf16|q8_0", "Stable Audio weight storage type."},
-        {"stable_audio.mem_saver", "true|false", "Release staged runtime graphs after each request; default false."},
+        {"stable_audio.weight_type", "native|f32|f16|bf16|q8_0", "Weight storage type; defaults to native."},
+        {"stable_audio.mem_saver", "bool", "Release staged runtime graphs after each request. Default: false.", false, "false"},
     };
     return out;
 }
@@ -145,9 +139,6 @@ std::unique_ptr<runtime::IVoiceTaskSession> StableAudioLoadedModel::create_task_
     }
     if (task.task != runtime::VoiceTaskKind::AudioGeneration) {
         throw std::runtime_error("Stable Audio supports only the gen task");
-    }
-    if (assets_->config.stable_audio_open_v1) {
-        return std::make_unique<foundation::FoundationSession>(task, options, assets_);
     }
     return std::make_unique<StableAudioSession>(task, options, assets_);
 }

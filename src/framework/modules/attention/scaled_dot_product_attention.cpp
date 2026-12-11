@@ -47,7 +47,7 @@ void validate_heads(const core::TensorValue & q, const core::TensorValue & k, co
     if (k.shape.dims[2] != v.shape.dims[2]) {
         throw std::runtime_error("ScaledDotProductAttention key/value step mismatch");
     }
-    if (q.shape.dims[3] != dim || k.shape.dims[3] != dim || v.shape.dims[3] != dim) {
+    if (q.shape.dims[3] != dim || k.shape.dims[3] != dim || v.shape.dims[3] <= 0) {
         throw std::runtime_error("ScaledDotProductAttention head dimension mismatch");
     }
 }
@@ -60,25 +60,36 @@ core::TensorValue build_explicit(
     const std::optional<core::TensorValue> & attention_mask,
     float scale,
     ggml_prec precision,
-    AttentionCausality causality) {
+    AttentionCausality causality,
+    const std::optional<core::TensorValue> & score_scale,
+    const std::optional<core::TensorValue> & sinks) {
     const MatMulModule matmul;
     auto scores = matmul.build(ctx, q_heads, TransposeModule({{0, 1, 3, 2}, k_heads.shape.rank}).build(ctx, k_heads));
     ggml_mul_mat_set_prec(scores.tensor, precision);
     scores = core::ensure_backend_addressable_layout(ctx, scores);
+    if (score_scale.has_value()) {
+        auto scalar_shape = scores.shape;
+        for (size_t axis = 0; axis < scalar_shape.rank; ++axis) scalar_shape.dims[axis] = 1;
+        auto multiplier = core::reshape_tensor(ctx, *score_scale, scalar_shape);
+        scores = MulModule().build(ctx, scores, RepeatModule({scores.shape}).build(ctx, multiplier));
+    }
     core::TensorValue attn;
     if (attention_mask.has_value()) {
         attn = core::wrap_tensor(
-            ggml_soft_max_ext(ctx.ggml, scores.tensor, attention_mask->tensor, scale, 0.0F),
+            ggml_soft_max_ext(ctx.ggml, scores.tensor, attention_mask->tensor, score_scale ? 1.0F : scale, 0.0F),
             scores.shape,
             GGML_TYPE_F32);
     } else {
-        scores = core::wrap_tensor(ggml_scale(ctx.ggml, scores.tensor, scale), scores.shape, GGML_TYPE_F32);
+        if (!score_scale) {
+            scores = core::wrap_tensor(ggml_scale(ctx.ggml, scores.tensor, scale), scores.shape, GGML_TYPE_F32);
+        }
         if (causality == AttentionCausality::Causal) {
             scores = core::wrap_tensor(ggml_diag_mask_inf(ctx.ggml, scores.tensor, 0), scores.shape, GGML_TYPE_F32);
         }
         scores = core::ensure_backend_addressable_layout(ctx, scores);
         attn = core::wrap_tensor(ggml_soft_max(ctx.ggml, scores.tensor), scores.shape, GGML_TYPE_F32);
     }
+    if (sinks) ggml_soft_max_add_sinks(attn.tensor, sinks->tensor);
     auto context = matmul.build(ctx, attn, v_heads);
     ggml_mul_mat_set_prec(context.tensor, precision);
     return TransposeModule({{0, 2, 1, 3}, context.shape.rank}).build(ctx, context);
@@ -135,7 +146,7 @@ core::TensorValue build_explicit_cpu_per_head_one(
     auto v_2d = core::reshape_tensor(
         ctx,
         core::ensure_backend_addressable_layout(ctx, v),
-        core::TensorShape::from_dims({key_steps, head_dim}));
+        core::TensorShape::from_dims({key_steps, v.shape.dims[3]}));
     ggml_tensor * scores_raw = ggml_mul_mat(ctx.ggml, k_2d.tensor, q_2d.tensor);
     ggml_mul_mat_set_prec(scores_raw, precision);
     auto scores = core::wrap_tensor(
@@ -152,7 +163,7 @@ core::TensorValue build_explicit_cpu_per_head_one(
     return core::reshape_tensor(
         ctx,
         core::ensure_backend_addressable_layout(ctx, context),
-        core::TensorShape::from_dims({1, query_steps, 1, head_dim}));
+        core::TensorShape::from_dims({1, query_steps, 1, v.shape.dims[3]}));
 }
 
 core::TensorValue build_explicit_cpu_per_head(
@@ -213,20 +224,39 @@ core::TensorValue build_flash(
     const std::optional<core::TensorValue> & attention_mask,
     float scale,
     ggml_prec precision,
-    AttentionCausality causality) {
+    AttentionCausality causality,
+    bool pad_head_dim,
+    const std::optional<core::TensorValue> & sinks) {
     if (!attention_mask.has_value() && causality == AttentionCausality::Causal) {
         throw std::runtime_error("ScaledDotProductAttention flash lowering requires an explicit causal mask");
     }
-    const auto q = core::ensure_backend_addressable_layout(ctx, q_heads);
-    const auto k = core::ensure_backend_addressable_layout(ctx, k_heads);
-    const auto v = core::ensure_backend_addressable_layout(ctx, v_heads);
+    auto q = core::ensure_backend_addressable_layout(ctx, q_heads);
+    auto k = core::ensure_backend_addressable_layout(ctx, k_heads);
+    auto v = core::ensure_backend_addressable_layout(ctx, v_heads);
+    if (pad_head_dim) {
+        int64_t width = 64;
+        while (width < q.shape.dims[3]) {
+            width *= 2;
+        }
+        if (width != q.shape.dims[3]) {
+            const Pad2dModule pad({0, width - q.shape.dims[3], 0, 0});
+            q = pad.build(ctx, q);
+            k = pad.build(ctx, k);
+            v = pad.build(ctx, v);
+        }
+    }
     ggml_tensor * mask = attention_mask.has_value() ? attention_mask->tensor : nullptr;
     auto * flash = ggml_flash_attn_ext(ctx.ggml, q.tensor, k.tensor, v.tensor, mask, scale, 0.0F, 0.0F);
     ggml_flash_attn_ext_set_prec(flash, precision);
-    return core::wrap_tensor(
+    if (sinks) ggml_flash_attn_ext_add_sinks(flash, sinks->tensor);
+    auto context = core::wrap_tensor(
         flash,
         core::TensorShape::from_dims({q.shape.dims[0], q.shape.dims[2], q.shape.dims[1], q.shape.dims[3]}),
         GGML_TYPE_F32);
+    if (v.shape.dims[3] != v_heads.shape.dims[3]) {
+        context = SliceModule({3, 0, v_heads.shape.dims[3]}).build(ctx, context);
+    }
+    return context;
 }
 
 core::TensorValue build_flash_preserve_views(
@@ -237,17 +267,39 @@ core::TensorValue build_flash_preserve_views(
     const std::optional<core::TensorValue> & attention_mask,
     float scale,
     ggml_prec precision,
-    AttentionCausality causality) {
+    AttentionCausality causality,
+    const std::optional<core::TensorValue> & sinks) {
     if (!attention_mask.has_value() && causality == AttentionCausality::Causal) {
         throw std::runtime_error("ScaledDotProductAttention view-preserving flash lowering requires an explicit causal mask");
     }
     ggml_tensor * mask = attention_mask.has_value() ? attention_mask->tensor : nullptr;
     auto * flash = ggml_flash_attn_ext(ctx.ggml, q_heads.tensor, k_heads.tensor, v_heads.tensor, mask, scale, 0.0F, 0.0F);
     ggml_flash_attn_ext_set_prec(flash, precision);
+    if (sinks) ggml_flash_attn_ext_add_sinks(flash, sinks->tensor);
     return core::wrap_tensor(
         flash,
         core::TensorShape::from_dims({q_heads.shape.dims[0], q_heads.shape.dims[2], q_heads.shape.dims[1], q_heads.shape.dims[3]}),
         GGML_TYPE_F32);
+}
+
+core::TensorValue build_cuda_flash_f16_head40(
+    core::ModuleBuildContext & ctx,
+    const core::TensorValue & q_heads,
+    const core::TensorValue & k_heads,
+    const core::TensorValue & v_heads,
+    const std::optional<core::TensorValue> & attention_mask,
+    float scale) {
+    if (ctx.backend_type != core::BackendType::Cuda ||
+        q_heads.type != GGML_TYPE_F16 || k_heads.type != GGML_TYPE_F16 ||
+        v_heads.type != GGML_TYPE_F16 || q_heads.shape.dims[3] != 40 ||
+        attention_mask.has_value()) {
+        throw std::runtime_error("CUDA FP16 head-40 attention requires FP16 Q/K/V and no mask");
+    }
+    auto * result = ggml_flash_attn_f16_head40(
+        ctx.ggml, q_heads.tensor, k_heads.tensor, v_heads.tensor, scale);
+    return core::wrap_tensor(result,
+        core::TensorShape::from_dims({q_heads.shape.dims[0], q_heads.shape.dims[2],
+            q_heads.shape.dims[1], q_heads.shape.dims[3]}), GGML_TYPE_F16);
 }
 
 }  // namespace
@@ -272,18 +324,52 @@ core::TensorValue ScaledDotProductAttentionModule::build(
     const core::TensorValue & q_heads,
     const core::TensorValue & k_heads,
     const core::TensorValue & v_heads,
-    const std::optional<core::TensorValue> & attention_mask) const {
+    const std::optional<core::TensorValue> & attention_mask,
+    const std::optional<core::TensorValue> & score_scale) const {
+    return build(ctx, q_heads, k_heads, v_heads, attention_mask, score_scale, std::nullopt);
+}
+
+core::TensorValue ScaledDotProductAttentionModule::build(
+    core::ModuleBuildContext & ctx,
+    const core::TensorValue & q_heads,
+    const core::TensorValue & k_heads,
+    const core::TensorValue & v_heads,
+    const std::optional<core::TensorValue> & attention_mask,
+    const std::optional<core::TensorValue> & score_scale,
+    const std::optional<core::TensorValue> & sinks) const {
     validate_heads(q_heads, k_heads, v_heads, config_.head_dim);
-    const float scale = 1.0F / std::sqrt(static_cast<float>(config_.head_dim));
+    if (sinks) {
+        core::validate_shape(*sinks, core::TensorShape::from_dims({q_heads.shape.dims[1]}), "attention sinks");
+        if (sinks->type != GGML_TYPE_F32 ||
+            config_.lowering == ScaledDotProductAttentionLowering::ExplicitCpuPerHead ||
+            config_.lowering == ScaledDotProductAttentionLowering::CudaFlashF16Head40) {
+            throw std::runtime_error("Attention sinks require F32 values and explicit or standard flash lowering");
+        }
+    }
+    if (score_scale && (config_.lowering != ScaledDotProductAttentionLowering::Explicit ||
+                       score_scale->shape.num_elements() != 1)) {
+        throw std::runtime_error("ScaledDotProductAttention tensor score scale requires explicit lowering and one element");
+    }
+    if ((config_.lowering == ScaledDotProductAttentionLowering::Flash ||
+         config_.lowering == ScaledDotProductAttentionLowering::FlashPreserveViews) &&
+        v_heads.shape.dims[3] != config_.head_dim) {
+        throw std::runtime_error("ScaledDotProductAttention flash lowering requires equal Q/K/V widths");
+    }
+    const float scale = config_.scale.value_or(1.0F / std::sqrt(static_cast<float>(config_.head_dim)));
     switch (config_.lowering) {
         case ScaledDotProductAttentionLowering::Explicit:
-            return build_explicit(ctx, q_heads, k_heads, v_heads, attention_mask, scale, config_.precision, config_.causality);
+            return build_explicit(ctx, q_heads, k_heads, v_heads, attention_mask, scale, config_.precision, config_.causality, score_scale, sinks);
         case ScaledDotProductAttentionLowering::ExplicitCpuPerHead:
             return build_explicit_cpu_per_head(ctx, q_heads, k_heads, v_heads, attention_mask, scale, config_.precision, config_.causality);
         case ScaledDotProductAttentionLowering::Flash:
-            return build_flash(ctx, q_heads, k_heads, v_heads, attention_mask, scale, config_.precision, config_.causality);
+            return build_flash(ctx, q_heads, k_heads, v_heads, attention_mask, scale, config_.precision, config_.causality, config_.pad_head_dim, sinks);
         case ScaledDotProductAttentionLowering::FlashPreserveViews:
-            return build_flash_preserve_views(ctx, q_heads, k_heads, v_heads, attention_mask, scale, config_.precision, config_.causality);
+            return build_flash_preserve_views(ctx, q_heads, k_heads, v_heads, attention_mask, scale, config_.precision, config_.causality, sinks);
+        case ScaledDotProductAttentionLowering::CudaFlashF16Head40:
+            if (config_.causality != AttentionCausality::NonCausal) {
+                throw std::runtime_error("CUDA FP16 head-40 attention does not support causal attention");
+            }
+            return build_cuda_flash_f16_head40(ctx, q_heads, k_heads, v_heads, attention_mask, scale);
     }
     throw std::runtime_error("Unsupported scaled dot-product attention lowering");
 }

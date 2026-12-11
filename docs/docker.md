@@ -17,6 +17,12 @@
 - For Vulkan:
   - The host must expose a working Vulkan device to Docker, typically through `/dev/dri` on Linux.
   - The container user needs access to the host render/video device groups.
+- For Rockchip NPU (RKNN):
+  - The host must expose the NPU device nodes: `/dev/dri` on a mainline
+    (rocket DRM) kernel, `/dev/rknpu` on a vendor BSP kernel, plus `/dev/dma_heap`
+    for the shared-buffer allocator.
+  - The image is arm64-only (the Rockchip runtime library is), and `.rknn` engines are
+    compiled per SoC, so engines must match the board (see `docs/build/rockchip-npu.md`).
 
 ## Image Variants
 
@@ -29,6 +35,7 @@ The following backends are supported:
 - **cuda13**
 - **vulkan**
 - **cpu**
+- **rockchip** (Rockchip NPU; arm64 only, manual or local build)
 
 The following architectures are supported:
 - **amd64**
@@ -47,7 +54,11 @@ compile only these two targets, producing two images and two standalone archives
 | CUDA 13 | linux/amd64 | `ghcr.io/xbl916/audio.cpp:full-cuda13` | `audio-<tag>-bin-linux-amd64-cuda13.tar.gz` |
 
 The workflow publishes to `ghcr.io/<owner>/<repository>` in lowercase. CPU, Vulkan,
-and arm64 builds are available on demand through the manual inputs below.
+and arm64 builds are available on demand through the manual inputs below. Select
+`rockchip-2.3.2` with `arm64` for the Rockchip backend.
+
+Semantic release tags and manual semver runs also publish images using the
+format `<version>-full-<backend>`, e.g. `0.9.7-full-cuda12` or `0.9.7-full-cuda13`.
 
 Images for a specific day/commit can be found in the
 [versions](https://github.com/xbl916/audio.cpp/pkgs/container/audio.cpp/versions?filters%5Bversion_type%5D=tagged)
@@ -77,7 +88,7 @@ creates or updates the matching GitHub Release with both archives and SHA-256
 checksum files. Tags containing a hyphen create a prerelease when no release exists.
 
 Each archive includes `audiocpp_cli`, `audiocpp_server`, `audiocpp_model_manager`,
-`model_perf`, project shared libraries, resolved CUDA/system runtime libraries,
+project shared libraries, resolved CUDA/system runtime libraries,
 `model_specs/`, `tools/`, version metadata, and dependency instructions. Top-level
 launchers locate the bundled libraries. NVIDIA driver libraries and glibc remain
 host dependencies; model weights are downloaded separately.
@@ -108,8 +119,8 @@ tags containing the updated configuration.
 ### Manual builds for other targets
 
 Use `gh workflow run` after authenticating GitHub CLI. The `backends` input accepts
-`cpu,cuda12,cuda13,vulkan`; `architectures` accepts `amd64,arm64`. Values are
-comma-separated and every selected backend is built for every selected architecture.
+`cpu,cuda12,cuda13,vulkan,rockchip-2.3.2`; `architectures` accepts `amd64,arm64`. Values are
+comma-separated and Rockchip builds only for arm64.
 Defaults are `cuda12,cuda13` and `amd64`. Manual runs always build the selected ref.
 
 ```bash
@@ -136,7 +147,7 @@ gh workflow run docker.yml --repo xbl916/audio.cpp --ref v1.2.3 \
 
 A tag ref supplies the embedded version and creates versioned image tags for the
 selected backends. A branch ref defaults to embedded version `dev`; use
-`-f version=1.2.3` to change that embedded version only. Each published backend's
+`-f version=1.2.3` to embed that version and publish the corresponding semver image alias. Each published backend's
 manifest contains exactly the selected architectures, replacing the previous manifest
 for the same image tag. Unselected backends are not updated.
 
@@ -224,6 +235,18 @@ docker build -f .devops/vulkan.Dockerfile -t local/audio.cpp:full-vulkan .
 docker build -f .devops/cpu.Dockerfile -t local/audio.cpp:full-cpu .
 ```
 
+### Rockchip NPU (RKNN)
+
+Arm64 only (the Rockchip runtime library is aarch64): build on the board, on an
+arm64 runner, or under binfmt emulation. The build stage downloads `librknnrt.so`
+and its headers from the pinned `airockchip/rknn-toolkit2` tag (an ARG, with a
+sha256 pin), so the runtime version is explicit and the engines you install must
+be converted with the matching toolkit version.
+
+```bash
+docker build --platform linux/arm64 -f .devops/rockchip.Dockerfile -t local/audio.cpp:full-rockchip .
+```
+
 ## Usage
 
 For CLI use, mount the model directory `<models-dir>` into the container.
@@ -282,7 +305,36 @@ already exist in the configured path.
 docker run --rm -v "<models-dir>:/models:ro" ghcr.io/xbl916/audio.cpp:full-cpu <cli|server> --model /models/<model> <...>
 ```
 
+### Rockchip NPU (RKNN)
+
+Pass the NPU device nodes (straced on an RK3588 board: the driver opens the DRM
+cards on a mainline kernel; a vendor BSP kernel exposes `/dev/rknpu` — add that
+`--device` there) and name the per-SoC engines in the family's `exec_plan`.
+Prebuilt RK3588 engines install next to the family weights through the model
+manager, so a bare file name resolves:
+
+```bash
+docker run --rm --device /dev/dri --device /dev/dma_heap \
+  -v "<models-dir>:/app/models" \
+  local/audio.cpp:full-rockchip \
+  cli --task tts --family piper_tts --model /app/models/<model>.gguf \
+  --session-option 'piper_tts.exec_plan={"decoder":{"impl":"rknn","artifacts":{"main":"<decoder>.rknn"}}}' \
+  --text "<text>" --out /app/models/out.wav
+```
+
+Without the device nodes the run fails loudly — `rknn_init failed with code -1`
+on the first plan step — rather than falling back silently.
+
 See the fully working [examples](#examples) below.
+
+## Optional model runtime dependencies
+
+Models such as Kokoro require eSpeak-ng inside the container; installing it on
+the host is not enough. CPU, CUDA and Vulkan users can follow the
+[eSpeak-ng Docker instructions](espeak_phonemizer.md#docker) to build a derived
+image with the shared library, dependencies and data. Rockchip images already
+include eSpeak-ng. Japanese Kokoro also requires MeCab and matching dictionary
+resources, as described in that guide.
 
 ## Examples
 

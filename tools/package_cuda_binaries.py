@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 
-BINARIES = ('audiocpp_cli', 'audiocpp_server', 'audiocpp_model_manager', 'model_perf')
+BINARIES = ('audiocpp_cli', 'audiocpp_server', 'audiocpp_model_manager')
 # These belong to the host OS or installed NVIDIA driver, not the CUDA toolkit.
 HOST_LIBRARIES = {
     'libc.so.6', 'libm.so.6', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1',
@@ -119,7 +119,6 @@ Run the launchers in this directory, which locate the bundled shared libraries:
   ./audiocpp_server --config /absolute/path/to/server.json
   ./audiocpp_cli --help
   ./audiocpp_model_manager --help
-  ./model_perf --help
 
 Requirements:
 - Linux x86_64, Ubuntu 24.04 / glibc 2.39 or a compatible newer system.

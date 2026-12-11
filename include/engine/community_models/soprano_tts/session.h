@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/model_spec/metadata.h"
+#include <chrono>
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/community_models/soprano_tts/assets.h"
@@ -20,8 +21,8 @@ struct SopranoRequest {
     SopranoGenerationOptions generation;
 };
 
-class SopranoTTSGenerator;
-class SopranoDecoderRuntime;
+class SopranoQwen3Generator;
+class SopranoVocosRuntime;
 
 class SopranoTTSOfflineSession final : public runtime::RuntimeSessionBase,
                                        public runtime::IOfflineVoiceTaskSession,
@@ -56,14 +57,15 @@ private:
     std::vector<SopranoRequest> streaming_requests_;
     size_t streaming_index_ = 0;
     std::vector<runtime::AudioBuffer> streaming_chunks_;
+    std::chrono::steady_clock::time_point stream_wall_start_{};
     bool streaming_started_ = false;
     runtime::StreamEventCallback stream_sink_;
 
     runtime::TaskSpec task_;
     std::shared_ptr<const SopranoTTSAssets> assets_;
     std::shared_ptr<const engine::model_spec::ModelContract> contract_;
-    std::unique_ptr<SopranoTTSGenerator> generator_;
-    std::unique_ptr<SopranoDecoderRuntime> decoder_;
+    std::unique_ptr<SopranoQwen3Generator> generator_;
+    std::unique_ptr<SopranoVocosRuntime> decoder_;
 };
 
 }  // namespace engine::community_models::soprano_tts

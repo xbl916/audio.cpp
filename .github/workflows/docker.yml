@@ -2,7 +2,7 @@
 #
 # Automatic builds: CUDA 12 and CUDA 13 on amd64 only.
 # Also packages Linux amd64 CUDA binaries from those images for GitHub Releases.
-# Manual builds can select cpu/cuda12/cuda13/vulkan and amd64/arm64.
+# Manual builds can select cpu/cuda12/cuda13/vulkan and amd64/arm64, plus arm64 Rockchip.
 # Produces images on ghcr.io:
 #   full-cpu                     (latest, mutable)
 #   full-cpu-YYYYMMDD-HHHHHHH    (pinned to date + short SHA, immutable)
@@ -28,7 +28,7 @@ on:
         type: string
         default: dev
       backends:
-        description: 'Comma-separated backends: cpu,cuda12,cuda13,vulkan'
+        description: 'Comma-separated backends: cpu,cuda12,cuda13,vulkan,rockchip-2.3.2'
         type: string
         default: cuda12,cuda13
       architectures:
@@ -89,22 +89,31 @@ jobs:
 
           manual = os.environ['EVENT_NAME'] == 'workflow_dispatch'
           backends = select(os.environ['INPUT_BACKENDS'] if manual else '',
-                            'cuda12,cuda13', ['cpu', 'cuda12', 'cuda13', 'vulkan'])
+                            'cuda12,cuda13', ['cpu', 'cuda12', 'cuda13', 'vulkan', 'rockchip-2.3.2'])
           arches = select(os.environ['INPUT_ARCHITECTURES'] if manual else '',
                           'amd64', ['amd64', 'arm64'])
           builds = []
+          merges = []
           for backend in backends:
-              for arch in arches:
+              dockerfile = 'cuda' if backend.startswith('cuda') else backend
+              selected_arches = arches
+              if backend == 'rockchip-2.3.2':
+                  if 'arm64' not in arches:
+                      raise SystemExit('rockchip-2.3.2 requires arm64 in architectures')
+                  selected_arches = ['arm64']
+                  dockerfile = 'rockchip'
+              merges.append({'tag': backend, 'arches': ' '.join(selected_arches)})
+              for arch in selected_arches:
                   entry = {
                       'tag': backend,
-                      'dockerfile': f".devops/{'cuda' if backend.startswith('cuda') else backend}.Dockerfile",
+                      'dockerfile': f".devops/{dockerfile}.Dockerfile",
+                      'rknn_sdk_tag': 'v2.3.2' if dockerfile == 'rockchip' else '',
                       'platforms': f'linux/{arch}',
                       'arch': arch,
                       'runs_on': 'ubuntu-24.04-arm' if arch == 'arm64' else 'ubuntu-24.04',
                       'cuda_version': {'cuda12': '12.9.2', 'cuda13': '13.3.0'}.get(backend, ''),
                   }
                   builds.append(entry)
-          merges = [{'tag': backend, 'arches': ' '.join(arches)} for backend in backends]
           binaries = [backend for backend in backends if backend.startswith('cuda') and 'amd64' in arches]
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print('build_matrix=' + json.dumps({'include': builds}), file=output)
@@ -190,6 +199,7 @@ jobs:
             IMAGE_URL=${{ github.server_url }}/${{ github.repository }}
             IMAGE_SOURCE=${{ github.server_url }}/${{ github.repository }}
             ${{ matrix.cuda_version && format('CUDA_VERSION={0}', matrix.cuda_version) || '' }}
+            ${{ matrix.rknn_sdk_tag && format('RKNN_SDK_TAG={0}', matrix.rknn_sdk_tag) || '' }}
           cache-from: type=registry,ref=ghcr.io/${{ needs.metadata.outputs.image_repo }}:cache-${{ matrix.arch }}-${{ matrix.tag }}
           cache-to: type=registry,ref=ghcr.io/${{ needs.metadata.outputs.image_repo }}:cache-${{ matrix.arch }}-${{ matrix.tag }},mode=max
 
@@ -275,6 +285,7 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.metadata.outputs.release_tag }}
+          APP_VERSION: ${{ needs.metadata.outputs.app_version }}
           EXPECTED_ARCHES: ${{ matrix.arches }}
         run: |
           set -euo pipefail
@@ -305,6 +316,7 @@ jobs:
 
           # OCI annotations for the merged manifest
           annotations=(
+            --annotation "index:org.opencontainers.image.version=${APP_VERSION}"
             --annotation "index:org.opencontainers.image.created=${build_date}"
             --annotation "index:org.opencontainers.image.revision=${{ github.sha }}"
             --annotation "index:org.opencontainers.image.url=${image_url}"
@@ -316,6 +328,10 @@ jobs:
 
           echo "  → ${immutable}"
           docker buildx imagetools create "${annotations[@]}" --tag "${repo}:${immutable}" "${refs[@]}"
+
+          if [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+            docker buildx imagetools create "${annotations[@]}" --tag "${repo}:${APP_VERSION}-full-${tag}" "${refs[@]}"
+          fi
 
           if [[ -n "$RELEASE_TAG" ]]; then
             versioned="full-${tag}-${RELEASE_TAG}"

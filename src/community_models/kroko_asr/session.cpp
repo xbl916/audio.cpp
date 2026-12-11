@@ -32,6 +32,8 @@ std::shared_ptr<const KrokoASRAssets> require_assets(
     return assets;
 }
 
+
+
 std::shared_ptr<const engine::model_spec::ModelContract> require_contract(
     std::shared_ptr<const engine::model_spec::ModelContract> contract) {
     if (contract == nullptr) {
@@ -103,6 +105,24 @@ int64_t normalized_audio_samples(const runtime::AudioBuffer & audio) {
         static_cast<double>(audio.channels);
     return static_cast<int64_t>(std::llround(
         frames * 16000.0 / static_cast<double>(audio.sample_rate)));
+}
+
+// Spans are computed in 16 kHz samples; callers get them in samples of the
+// audio they passed, the clock other ASR families report and the server
+// labels with the input's sample_rate.
+runtime::TimeSpan input_span(
+    runtime::TimeSpan span,
+    int input_sample_rate) {
+    if (input_sample_rate <= 0 || input_sample_rate == 16000) {
+        return span;
+    }
+    const double scale =
+        static_cast<double>(input_sample_rate) / 16000.0;
+    span.start_sample = static_cast<int64_t>(std::llround(
+        static_cast<double>(span.start_sample) * scale));
+    span.end_sample = static_cast<int64_t>(std::llround(
+        static_cast<double>(span.end_sample) * scale));
+    return span;
 }
 
 runtime::AudioBuffer with_tail_padding(
@@ -241,13 +261,13 @@ KrokoASRSession::KrokoASRSession(
           assets_->tokens,
           static_cast<int32_t>(assets_->config.blank_id),
           static_cast<int32_t>(assets_->config.unk_id)),
-      decoder_(assets_),
+      decoder_(assets_, execution_context().config().threads),
       subsampling_(assets_, execution_context()),
       zipformer_(assets_, execution_context()),
       chunk_scratch_(
           static_cast<size_t>(
-              assets_->config.chunk_size *
-              assets_->config.feature_dim),
+              assets_->config.streaming ? assets_->config.chunk_size *
+              assets_->config.feature_dim : 0),
           0.0F) {
     if (task_.task != runtime::VoiceTaskKind::Asr ||
         (task_.mode != runtime::RunMode::Offline &&
@@ -255,6 +275,8 @@ KrokoASRSession::KrokoASRSession(
         throw std::runtime_error(
             "Kroko ASR supports offline and streaming ASR sessions");
     }
+    if (!assets_->config.streaming && task_.mode == runtime::RunMode::Streaming)
+        throw std::runtime_error("This Kroko package supports offline ASR only");
     for (const auto & [key, value] : options.options) {
         (void)value;
         if (key.rfind("kroko_asr.", 0) == 0 &&
@@ -507,7 +529,26 @@ runtime::TaskResult KrokoASRSession::make_result(
         language};
     result.word_timestamps = build_word_timestamps(
         tokenizer_, decoded, audio_samples);
-    result.speech_segments = endpoint_segments_;
+    for (auto & word : result.word_timestamps) {
+        word.span = input_span(word.span, input_sample_rate_);
+    }
+    result.speech_segments = input_segments();
+    return result;
+}
+
+runtime::SpeechSegment KrokoASRSession::input_segment(
+    runtime::SpeechSegment segment) const {
+    segment.span = input_span(segment.span, input_sample_rate_);
+    return segment;
+}
+
+std::vector<runtime::SpeechSegment>
+KrokoASRSession::input_segments() const {
+    std::vector<runtime::SpeechSegment> result;
+    result.reserve(endpoint_segments_.size());
+    for (const auto & segment : endpoint_segments_) {
+        result.push_back(input_segment(segment));
+    }
     return result;
 }
 
@@ -524,11 +565,12 @@ runtime::TaskResult KrokoASRSession::run(
     }
     const std::string language = request_language(request);
     configure_request(request);
+    input_sample_rate_ = request.audio_input->sample_rate;
     subsampling_.reset();
     zipformer_.reset();
     const auto start = Clock::now();
-    const auto padded_audio =
-        with_tail_padding(*request.audio_input);
+    const auto padded_audio = assets_->config.streaming
+        ? with_tail_padding(*request.audio_input) : *request.audio_input;
     const auto features =
         compute_kroko_fbank(padded_audio);
     if (features.frames <= 0) {
@@ -539,8 +581,14 @@ runtime::TaskResult KrokoASRSession::run(
     const int64_t chunk_shift = assets_->config.chunk_shift;
     const int64_t dimension = assets_->config.feature_dim;
     int64_t encoder_frames = 0;
+    if (!assets_->config.streaming) {
+        const auto embedded = subsampling_.encode_subsampled_chunk(features.values);
+        const auto encoded = zipformer_.encode_chunk(embedded.values);
+        decoder_.append(encoded.values, encoded.frames, encoded.channels);
+        encoder_frames = encoded.frames;
+    }
     for (int64_t offset = 0;
-         offset < features.frames;
+         assets_->config.streaming && offset < features.frames;
          offset += chunk_shift) {
         std::fill(
             chunk_scratch_.begin(),
@@ -585,7 +633,7 @@ runtime::TaskResult KrokoASRSession::run(
     engine::debug::trace_log_scalar(
         "kroko_asr.encoder_frames", encoder_frames);
     engine::debug::timing_log_scalar(
-        "kroko_asr.session_ms",
+        "session.wall_ms",
         engine::debug::elapsed_ms(start, Clock::now()));
     return result;
 }
@@ -599,21 +647,13 @@ runtime::StreamingPolicy KrokoASRSession::streaming_policy() const {
     return policy;
 }
 
-void KrokoASRSession::start_stream(
+void KrokoASRSession::begin_stream(
     const runtime::TaskRequest & request) {
-    reset();
     streaming_language_ = request_language(request);
     configure_request(request);
-    stream_start_ = Clock::now();
-    stream_started_ = true;
 }
 
-void KrokoASRSession::set_stream_event_sink(
-    runtime::StreamEventCallback sink) {
-    stream_event_sink_ = std::move(sink);
-}
-
-void KrokoASRSession::reset() {
+void KrokoASRSession::reset_stream_state() {
     require_prepared("Kroko ASR reset");
     if (task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error(
@@ -627,7 +667,6 @@ void KrokoASRSession::reset() {
     endpoint_segments_.clear();
     processed_feature_offset_ = 0;
     streaming_total_samples_ = 0;
-    streaming_partials_.reset();
     streaming_source_offset_ = 0;
     streaming_source_frames_ = 0;
     streaming_next_output_sample_ = 0;
@@ -638,8 +677,8 @@ void KrokoASRSession::reset() {
     streaming_peak_source_values_ = 0;
     streaming_source_sample_rate_ = 0;
     streaming_source_channels_ = 0;
+    input_sample_rate_ = 16000;
     streaming_received_audio_ = false;
-    stream_started_ = false;
     subsampling_.reset();
     zipformer_.reset();
     decoder_.reset();
@@ -658,6 +697,7 @@ void KrokoASRSession::append_streaming_chunk(
     if (streaming_source_sample_rate_ == 0) {
         streaming_source_sample_rate_ = chunk.sample_rate;
         streaming_source_channels_ = chunk.channels;
+        input_sample_rate_ = chunk.sample_rate;
     } else if (
         streaming_source_sample_rate_ != chunk.sample_rate ||
         streaming_source_channels_ != chunk.channels) {
@@ -805,12 +845,13 @@ void KrokoASRSession::flush_streaming_resampler() {
     streaming_total_samples_ = target_samples;
 }
 
-runtime::StreamEvent KrokoASRSession::process_streaming_audio(
+void KrokoASRSession::process_streaming_audio(
     bool final) {
-    runtime::StreamEvent event;
+    runtime::AsrStreamMetadata event;
     event.is_final = final;
     if (streaming_audio_.samples.empty()) {
-        return event;
+        publish_metadata(std::move(event));
+        return;
     }
     const auto frontend_audio =
         final ? with_tail_padding(streaming_audio_) : streaming_audio_;
@@ -860,9 +901,9 @@ runtime::StreamEvent KrokoASRSession::process_streaming_audio(
                 activity.kind =
                     runtime::VoiceActivityEvent::Kind::
                         SpeechSegment;
+                activity.segment = input_segment(*segment);
                 activity.sample =
-                    segment->span.end_sample;
-                activity.segment = *segment;
+                    activity.segment->span.end_sample;
                 event.voice_activity.push_back(
                     std::move(activity));
             }
@@ -892,80 +933,47 @@ runtime::StreamEvent KrokoASRSession::process_streaming_audio(
             activity.kind =
                 runtime::VoiceActivityEvent::Kind::
                     SpeechSegment;
-            activity.sample = segment->span.end_sample;
-            activity.segment = *segment;
+            activity.segment = input_segment(*segment);
+            activity.sample = activity.segment->span.end_sample;
             event.voice_activity.push_back(
                 std::move(activity));
         }
     }
     if (processed || final) {
         const auto decoded = combined_decoded();
-        const auto result = make_result(
+        auto result = make_result(
             decoded,
             streaming_total_samples_,
             streaming_language_);
-        // A partial is the text decoded since the last one, not the whole
-        // transcript re-rendered: combined_decoded() restates everything
-        // decoded so far, so an appending consumer built it up quadratically.
-        // word_timestamps stays cumulative -- it is the finalized set, not a
-        // delta -- so the two fields differ on purpose.
         if (result.text_output.has_value()) {
-            std::string delta =
-                streaming_partials_.publish(
-                    result.text_output->text);
-            if (!delta.empty()) {
-                event.partial_text = runtime::Transcript{
-                    std::move(delta),
-                    result.text_output->language};
-            }
+            publish_transcript(std::move(*result.text_output),
+                std::move(result.word_timestamps), std::move(event));
+            return;
         }
-        event.word_timestamps = result.word_timestamps;
     }
-    return event;
+    publish_metadata(std::move(event));
 }
 
-runtime::StreamEvent KrokoASRSession::process_audio_chunk(
+void KrokoASRSession::consume_audio(
     const runtime::AudioChunk & chunk) {
     require_prepared("Kroko ASR process_audio_chunk");
-    if (task_.mode != runtime::RunMode::Streaming ||
-        !stream_started_) {
-        throw std::runtime_error(
-            "Kroko ASR streaming has not been started");
-    }
     append_streaming_chunk(chunk);
     streaming_peak_buffer_values_ = std::max(
         streaming_peak_buffer_values_,
         streaming_audio_.samples.size());
-    return process_streaming_audio(false);
+    process_streaming_audio(false);
 }
 
-runtime::TaskResult KrokoASRSession::finalize() {
+void KrokoASRSession::complete_stream(runtime::TaskResult & result) {
     require_prepared("Kroko ASR finalize");
-    if (task_.mode != runtime::RunMode::Streaming ||
-        !stream_started_) {
-        throw std::runtime_error(
-            "Kroko ASR streaming has not been started");
-    }
     if (!streaming_received_audio_) {
         throw std::runtime_error(
             "Kroko ASR finalize() requires streamed audio");
     }
     flush_streaming_resampler();
-    auto event = process_streaming_audio(true);
-    if (stream_event_sink_) {
-        stream_event_sink_(event);
-    }
-    // Built from the combined decode, not from event.partial_text. The partial
-    // is the increment since the last one now, so reusing it here would report
-    // only the final window as the transcript -- this read the whole transcript
-    // out of the partial only because the partial restated it every time.
-    runtime::TaskResult result = make_result(
-        combined_decoded(),
-        streaming_total_samples_,
-        streaming_language_);
-    engine::debug::timing_log_scalar(
-        "kroko_asr.session_ms",
-        engine::debug::elapsed_ms(stream_start_, Clock::now()));
+    process_streaming_audio(true);
+    result.text_output->language = streaming_language_;
+    result.speech_segments = input_segments();
     engine::debug::trace_log_scalar(
         "kroko_asr.streaming.encoder_chunks",
         streaming_encoder_chunks_);
@@ -978,12 +986,6 @@ runtime::TaskResult KrokoASRSession::finalize() {
     engine::debug::trace_log_scalar(
         "kroko_asr.streaming.total_samples",
         streaming_total_samples_);
-    stream_started_ = false;
-    return result;
-}
-
-runtime::TaskResult KrokoASRSession::finish_stream() {
-    return finalize();
 }
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_kroko_asr_loader() {

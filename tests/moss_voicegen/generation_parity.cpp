@@ -9,9 +9,9 @@
  */
 
 #include "engine/community_models/moss_voicegen/assets.h"
-#include "engine/community_models/moss_voicegen/backbone.h"
-#include "engine/community_models/moss_voicegen/delay_decoder.h"
-#include "engine/community_models/moss_voicegen/heads.h"
+#include "engine/framework/decoders/moss_tts_delay/backbone.h"
+#include "engine/framework/decoders/moss_tts_delay/delay_decoder.h"
+#include "engine/framework/decoders/moss_tts_delay/heads.h"
 #include "engine/community_models/moss_voicegen/tokenizer_text.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/execution_context.h"
@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -118,22 +119,22 @@ int main(int argc, char ** argv) {
         backend_config.threads = std::stoi(arg_value(argc, argv, "--threads", "8"));
         engine::core::ExecutionContext execution_context(backend_config);
 
-        const engine::models::moss_voicegen::MossVoiceGenBackboneRuntime backbone(
-            assets, execution_context, 512ull * 1024ull * 1024ull, 8192ull * 1024ull * 1024ull, weight_type);
-        const engine::models::moss_voicegen::MossVoiceGenHeadsRuntime heads(
-            assets, execution_context, 256ull * 1024ull * 1024ull, 4096ull * 1024ull * 1024ull, weight_type);
+        const engine::decoders::MossTtsDelayBackboneRuntime backbone(
+            assets->config, assets->model_weights, execution_context, 512ull * 1024ull * 1024ull, 8192ull * 1024ull * 1024ull, weight_type);
+        const engine::decoders::MossTtsDelayHeadsRuntime heads(
+            assets->config, assets->model_weights, execution_context, 256ull * 1024ull * 1024ull, 4096ull * 1024ull * 1024ull, weight_type);
 
-        engine::models::moss_voicegen::MossVoiceGenSamplingOptions sampling;
+        engine::decoders::MossTtsDelaySamplingOptions sampling;
         sampling.do_sample = false;
         sampling.text_temperature = 1.0F;
         sampling.audio_temperature = 1.0F;
         sampling.audio_repetition_penalty = 1.0F;
-        engine::models::moss_voicegen::MossVoiceGenDelayDecoder decoder(config, sampling, 0);
+        engine::decoders::MossTtsDelayDecoder decoder(config, sampling, 0);
 
         backbone.begin_generation(prompt_rows + steps + 8);
         auto hidden = backbone.prefill(prompt.text_tokens, prompt_bias);
 
-        engine::models::moss_voicegen::MossVoiceGenStepLogits logits;
+        engine::decoders::MossTtsDelayStepLogits logits;
         std::vector<float> row_bias(static_cast<size_t>(hidden_size), 0.0F);
         int64_t mismatching_rows = 0;
         int64_t produced = 0;
@@ -210,6 +211,22 @@ int main(int argc, char ** argv) {
         int64_t codebooks_out = 0;
         int64_t frames_out = 0;
         const auto codes = decoder.extract_audio_codes(codebooks_out, frames_out);
+        const auto codes_path = arg_value(argc, argv, "--dump-codes", "");
+        if (!codes_path.empty()) {
+            std::ofstream out(codes_path);
+            if (!out) throw std::runtime_error("cannot open codes output: " + codes_path);
+            out << "{\"codebooks\":" << codebooks_out << ",\"frames\":" << frames_out << ",\"codes\":[";
+            for (int64_t book = 0; book < codebooks_out; ++book) {
+                out << (book ? ",[" : "[");
+                for (int64_t frame = 0; frame < frames_out; ++frame) {
+                    if (frame) out << ',';
+                    out << codes[static_cast<size_t>(book * frames_out + frame)];
+                }
+                out << ']';
+            }
+            out << "]}\n";
+            if (!out) throw std::runtime_error("cannot write codes output: " + codes_path);
+        }
         const int64_t matching_prefix = first_divergent_row < 0 ? produced : first_divergent_row;
         std::cout << "generated rows=" << produced << "/" << steps
                   << " mismatching=" << mismatching_rows

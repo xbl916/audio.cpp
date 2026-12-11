@@ -1,4 +1,5 @@
 #include "model_installer.h"
+#include "engine/framework/io/filesystem.h"
 #include "engine/framework/package_manager/manager.h"
 
 #include <algorithm>
@@ -435,9 +436,10 @@ std::string ModelInstaller::start(
             std::lock_guard<std::mutex> lock(shared->mutex);
             auto & job = shared->jobs.at(package_id);
             job.state = job.cancel_requested ? "cancelled" : "failed";
+            const std::string detail = error.what() != nullptr ? std::string(error.what()) : std::string{};
             job.message = job.cancel_requested
                 ? "Download stopped; completed staging files were removed"
-                : error.what();
+                : (!detail.empty() ? detail : "Model installation failed");
             job.exit_code = -1;
             job.finished_at_ms = now_ms();
         }
@@ -563,6 +565,14 @@ std::string ModelInstaller::clean_partial(const std::string & package_id) {
         json_quote(message.empty() ? "Partial download files cleaned" : message) + "}";
 }
 
+std::optional<engine::package_manager::PackageInfo> ModelInstaller::package_info(
+    const std::string & package_id) const {
+    if (!valid_package_id(package_id)) {
+        return std::nullopt;
+    }
+    return state_->native_manager->package_info(package_id);
+}
+
 std::string ModelInstaller::remove(const std::string & package_id) {
     if (!valid_package_id(package_id)) {
         throw std::runtime_error("invalid model-manager package id");
@@ -645,7 +655,7 @@ std::string ModelInstaller::package_sizes() {
         const auto & source = state_->size_state == "complete"
             ? state_->size_output_path
             : state_->installed_output_path;
-        data = read_log_tail_text(source);
+        data = engine::io::read_text_file(source);
         while (!data.empty() && std::isspace(static_cast<unsigned char>(data.back()))) {
             data.pop_back();
         }

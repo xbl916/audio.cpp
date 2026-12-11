@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/framework/vision/media/processing.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -8,7 +10,7 @@
 
 namespace engine::models::minimax_h3 {
 
-enum class MiniMaxH3DitAccelerationMode {
+enum class MiniMaxH3DiTAccelerationMode {
     None,
     FirstBlockCache,
     Spectrum,
@@ -39,7 +41,7 @@ struct MiniMaxH3GenerateRequest {
     int64_t text_layerwise_batch = 1;
     int64_t dit_layerwise_batch = 1;
     int64_t dit_mlp_chunk_tokens = 0;
-    MiniMaxH3DitAccelerationMode dit_acceleration = MiniMaxH3DitAccelerationMode::None;
+    MiniMaxH3DiTAccelerationMode dit_acceleration = MiniMaxH3DiTAccelerationMode::None;
     float first_block_cache_threshold = 0.10F;
     float first_block_cache_start_percent = 0.10F;
     float first_block_cache_end_percent = 0.95F;
@@ -55,19 +57,11 @@ struct MiniMaxH3GenerateRequest {
     float spectrum_ridge_lambda = 0.1F;
 };
 
-struct MiniMaxH3VideoFrames {
-    int width = 0;
-    int height = 0;
-    int frames = 0;
-    int fps = 24;
-    std::vector<std::byte> rgb24;
-};
-
 struct MiniMaxH3GenerateResult {
     int sample_rate = 32000;
     int channels = 1;
     std::vector<float> samples;
-    std::optional<MiniMaxH3VideoFrames> video;
+    std::optional<engine::video::RgbVideoBuffer> video;
 };
 
 }  // namespace engine::models::minimax_h3

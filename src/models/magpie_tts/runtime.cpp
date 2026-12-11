@@ -5,17 +5,17 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
 #include "engine/framework/modules/attention/cross_attention.h"
-#include "engine/framework/modules/attention/feed_forward.h"
+#include "engine/framework/modules/feed_forward_modules.h"
 #include "engine/framework/modules/attention/self_attention.h"
 #include "engine/framework/modules/activation_modules.h"
-#include "engine/framework/modules/codecs/nemo_nano_codec.h"
+#include "engine/framework/codecs/nemo_nano_codec_runtime.h"
 #include "engine/framework/modules/conv_modules.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/lookup_modules.h"
 #include "engine/framework/modules/norm_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
 #include "engine/framework/modules/structural_modules.h"
-#include "engine/framework/modules/transformers/qwen_causal_decoder.h"
+#include "engine/framework/modules/transformers/causal_decoder.h"
 #include "engine/framework/modules/weight_binding.h"
 #include "engine/framework/sampling/hf_sampler.h"
 #include "engine/framework/sampling/torch_random.h"
@@ -735,7 +735,7 @@ struct MagpieTTSRuntime::Impl {
                 throw std::runtime_error("MagpieTTS decoder cross-cache conditioning shape mismatch");
             }
 
-            ggml_init_params params{64ull * 1024ull * 1024ull, nullptr, true};
+            ggml_init_params params{32ull * 1024ull * 1024ull, nullptr, true};
             ctx_.reset(ggml_init(params));
             if (ctx_ == nullptr) {
                 throw std::runtime_error("MagpieTTS failed to create decoder cross-cache graph context");
@@ -826,7 +826,7 @@ struct MagpieTTSRuntime::Impl {
             const int64_t hidden = config.embedding_dim;
             const int64_t stacked = config.audio_codebooks * config.frame_stacking_factor;
             const int64_t head_dim = hidden / config.local_heads;
-            ggml_init_params params{256ull * 1024ull * 1024ull, nullptr, true};
+            ggml_init_params params{64ull * 1024ull * 1024ull, nullptr, true};
             ctx_.reset(ggml_init(params));
             if (ctx_ == nullptr) {
                 throw std::runtime_error("MagpieTTS failed to create local transformer graph context");
@@ -874,6 +874,7 @@ struct MagpieTTSRuntime::Impl {
                 ggml_build_forward_expand(graph, logits.tensor);
                 graphs_[static_cast<size_t>(codebook)] = graph;
             }
+            debug::timing_log_context_reservation("magpie_tts.local_transformer.graph", ctx_.get());
             buffer_ = ggml_backend_alloc_ctx_tensors(ctx_.get(), owner_.backend);
             if (buffer_ == nullptr) {
                 throw std::runtime_error("MagpieTTS failed to allocate local transformer graph");
@@ -1036,7 +1037,7 @@ struct MagpieTTSRuntime::Impl {
         ggml_build_forward_expand(graph, encoded.tensor);
         arena.allocate(graph);
         const auto mask_values = make_mask(1, steps, steps);
-        const auto attention_mask_values = modules::qwen_causal_prefill_mask_values(1, steps);
+        const auto attention_mask_values = modules::causal_prefill_mask_values(1, steps);
         ggml_backend_tensor_set(token_ids.tensor, tokens.data(), 0, tokens.size() * sizeof(int32_t));
         ggml_backend_tensor_set(mask.tensor, mask_values.data(), 0, mask_values.size() * sizeof(int32_t));
         ggml_backend_tensor_set(
@@ -1129,7 +1130,7 @@ struct MagpieTTSRuntime::Impl {
         ggml_build_forward_expand(graph, last.tensor);
         arena.allocate(graph);
         auto input_mask_values = make_mask(batch, steps, steps);
-        auto self_attention_mask_values = modules::qwen_causal_prefill_mask_values(batch, steps);
+        auto self_attention_mask_values = modules::causal_prefill_mask_values(batch, steps);
         ggml_backend_tensor_set(input.tensor, decoder_input.data(), 0, decoder_input.size() * sizeof(float));
         ggml_backend_tensor_set(input_mask.tensor, input_mask_values.data(), 0, input_mask_values.size() * sizeof(int32_t));
         ggml_backend_tensor_set(

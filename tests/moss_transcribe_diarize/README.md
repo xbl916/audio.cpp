@@ -121,13 +121,13 @@ workspace. Native memory use must not be justified solely by fitting the GPU.
 
 ## GGUF
 
-`convert_gguf.py` calls the existing native converter with `--type orig`, embeds
+`tools/gguf/moss_transcribe_diarize_convert.py` calls the existing native converter with `--type orig`, embeds
 the model spec and tokenizer/configuration sidecars, and verifies all tensor
 shapes, BF16 types, and bytes. Only Whisper names change, to the existing OpenAI
 Whisper loader layout. No weights are quantized, folded, or numerically changed.
 
 ```bash
-conda run --no-capture-output -n qwen3-tts python tests/moss_transcribe_diarize/convert_gguf.py \
+conda run --no-capture-output -n qwen3-tts python tools/gguf/moss_transcribe_diarize_convert.py \
   --model /media/leo/Share/models/MOSS-Transcribe-Diarize \
   --output /media/leo/Share/models/audio.cpp-gguf/MOSS-Transcribe-Diarize-GGUF/moss-transcribe-diarize-bf16.gguf \
   --log build/logs/moss_transcribe_diarize/conversion.log
@@ -138,7 +138,7 @@ conda run --no-capture-output -n qwen3-tts python tests/moss_transcribe_diarize/
 Reuse `WhisperFrontendComponent::load_openai_layout` with explicit 16-head,
 24-layer configuration; `WhisperLogMelExtractor`; framework linear, activation,
 normalization, and embedding modules; `LlamaBpeTokenizer` with Qwen2
-pretokenization; and `QwenCausalDecodeRuntime` with managed KV cache. Model code
+pretokenization; and `CausalDecoderRuntime` with managed KV cache. Model code
 owns audio chunk assembly, four-frame merging, prompt time anchors, the adaptor,
 and output parsing. Large/frequent graphs must be session-owned and reused.
 
@@ -353,7 +353,7 @@ Historical `server_saver*` / `saver_*` evidence describes the removed CPU
 offload experiment, not the current implementation.
 
 ```bash
-conda run --no-capture-output -n qwen3-tts build/debug/bin/qwen_chunked_prefill_test \
+conda run --no-capture-output -n qwen3-tts build/debug/bin/causal_decoder_chunked_prefill_test \
   --backend cuda --log build/logs/moss_transcribe_diarize/chunked_unit_cuda.log
 ```
 

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,23 +20,9 @@ struct BackendConfig {
     BackendType type = BackendType::Cpu;
     int device = 0;
     int threads = 1;
+    // Empty selects the backend's default implementation.
+    std::string impl = {};
 };
-
-struct BackendDeviceInfo {
-    std::string backend;    // ggml registry name, e.g. "CUDA", "ROCm", "Vulkan", "CPU"
-    int index = 0;          // device index within the owning registry (the value --device takes)
-    std::string name;       // human-readable device name
-    std::string type;       // CPU, GPU, IGPU, ACCEL, or META
-};
-
-// Enumerates every device of every loaded ggml backend registry, in registry order.
-std::vector<BackendDeviceInfo> list_backend_devices();
-void print_backend_devices(std::ostream & out);
-
-// Load every registered ggml backend registry (idempotent). Needed before
-// query_backend_memory() can report GPU memory on a process that has not yet
-// initialized a backend.
-void ensure_backends_loaded();
 
 struct BackendMemorySnapshot {
     bool available = false;
@@ -44,9 +31,92 @@ struct BackendMemorySnapshot {
     int64_t free_bytes = 0;
 };
 
+struct BackendDeviceInfo {
+    std::string backend;    // ggml registry name, e.g. "CUDA", "ROCm", "Vulkan", "CPU"
+    int index = 0;          // device index within the owning registry (the value --device takes)
+    std::string name;       // display name for the text listing: the description, else the ggml device name
+    std::string type;       // CPU, GPU, IGPU, ACCEL, or META
+    std::string backend_option;  // --backend value that selects this registry; empty when none does (BLAS, RPC)
+    std::string device_name;     // ggml device name, e.g. "CUDA0" (the JSON "name")
+    std::string description;     // ggml device description, e.g. "NVIDIA GeForce RTX 5090"
+
+    // Filled only by list_backend_devices(true).
+    std::optional<std::string> pci_bus_id;  // ggml props device_id, e.g. "0000:01:00.0"
+    BackendMemorySnapshot memory;           // not available when the device reports no total, or free above it
+    ggml_backend_dev_caps caps{};
+};
+
+struct ResolvedBackendDevice {
+    BackendType type = BackendType::Cpu;
+    int device = 0;
+    BackendDeviceInfo info;
+};
+
+// Enumerates every device of every loaded ggml backend registry, in registry order.
+// query_properties also reads each device's PCI id, memory and caps. On CUDA and HIP
+// that creates the device's primary context, so the plain listing leaves it off.
+std::vector<BackendDeviceInfo> list_backend_devices(bool query_properties = false);
+// Resolves a user-supplied device name (from --device-name / "device_name") to a
+// concrete (BackendType, device index) pair without probing device properties
+// (avoiding CUDA/HIP context creation on unused GPUs). Matches selectable devices
+// (optionally filtered to backend_filter) by:
+//   1. exact case-insensitive ggml device_name (e.g. "CUDA0", "Vulkan1", "CPU")
+//   2. exact case-insensitive description (or display name)
+//   3. unique case-insensitive substring of description (or display name)
+// Throws std::runtime_error listing available devices on empty, missing, or ambiguous matches.
+ResolvedBackendDevice resolve_backend_device(
+    const std::string & query,
+    std::optional<BackendType> backend_filter,
+    const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_backend_device(
+    const std::string & query,
+    std::optional<BackendType> backend_filter = std::nullopt);
+// Canonical --backend option label for a BackendType (e.g. "cpu", "cuda", "best").
+const char * backend_option_label(BackendType type) noexcept;
+// Resolves which device `BackendType::BestAvailable` ("best") selects,
+// mirroring ggml_backend_init_best() (first GPU, then IGPU, then CPU in GGML
+// registry order, ignoring ACCEL/META) without probing properties or creating
+// a backend context. Throws std::runtime_error if no GPU, IGPU, or CPU device
+// is present.
+ResolvedBackendDevice resolve_best_backend_device(const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_best_backend_device();
+// Resolves the concrete backend and device that `init_backend(config)` selects
+// without creating a backend context. Delegates to resolve_best_backend_device()
+// for BackendType::BestAvailable; for explicit backends, looks up the matching
+// (type, device) entry (using device 0 for default-impl CPU, matching
+// ggml_backend_init_by_type) and falls back to the canonical option label if no
+// enumerated device matches.
+ResolvedBackendDevice resolve_effective_backend_device(
+    const BackendConfig & config,
+    const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_effective_backend_device(const BackendConfig & config);
+void print_backend_devices(std::ostream & out);
+// --list-devices --json: schema_version 1, documented in docs/usage.md.
+void print_backend_devices_json(std::ostream & out);
+void print_backend_devices_json(std::ostream & out, const std::vector<BackendDeviceInfo> & devices);
+
+// Load every registered ggml backend registry (idempotent). Needed before
+// query_backend_memory() can report GPU memory on a process that has not yet
+// initialized a backend.
+void ensure_backends_loaded();
+
 ggml_backend_t init_backend(const BackendConfig & config);
 void set_backend_threads(ggml_backend_t backend, int threads);
+// The CPU backend's extra weight buffer types, in ggml's order of preference
+// (AMX and KleidiAI when built, then CPU_REPACK). Their weights are laid out
+// for their own matmul kernels. Empty for other backends.
+std::vector<ggml_backend_buffer_type_t> cpu_extra_buffer_types(ggml_backend_t backend);
+// Whether the CPU kernels behind `backend` were built with `feature`, a name
+// from ggml's CPU feature list such as "AVX512_BF16". False for other backends.
+bool cpu_backend_has_feature(ggml_backend_t backend, const char * feature);
+// Whether `backend` runs ggml_mul_mat(w, F32 x) for a 2-D `type` weight w of
+// [ne0, ne1] (ggml order) held in `buffer_type`; llama.cpp's
+// weight_buft_supported probe.
+bool buffer_type_supports_matmul_weight(
+    ggml_backend_t backend, ggml_backend_buffer_type_t buffer_type, ggml_type type, int64_t ne0, int64_t ne1);
 BackendType backend_type(ggml_backend_t backend);
+// Whether `buffer` lives on a device owned by the HIP (ROCm) registry.
+bool is_hip_buffer(ggml_backend_buffer_t buffer);
 bool is_host_backend(ggml_backend_t backend);
 bool uses_host_graph_plan(BackendType type);
 bool uses_host_graph_plan(ggml_backend_t backend);
@@ -59,6 +129,10 @@ void trim_backend_pools(ggml_backend_t backend);
 // higher priority, 0 = default). No-op on non-CUDA backends and on builds
 // whose CUDA backend does not export the hook.
 void set_backend_stream_priority(ggml_backend_t backend, int priority);
+// Opts this CUDA backend instance into folding bf16-reference rounding into
+// RMS_NORM*MUL, ADD and SwiGLU kernels (bit-identical, fewer launches). No-op
+// on other backends and on builds whose CUDA backend does not export the hook.
+void set_backend_round_bf16_fusion(ggml_backend_t backend, bool enabled);
 void * backend_cuda_stream(ggml_backend_t backend);
 // evict_cuda_graph_cache=false (the default) is the historical no-op;
 // true drops the backend's cached compiled-graph state (CUDA/HIP graph
@@ -66,6 +140,10 @@ void * backend_cuda_stream(ggml_backend_t backend);
 void release_backend_graph_resources(ggml_backend_t backend, ggml_cgraph * graph, bool evict_cuda_graph_cache = false);
 void release_backend_graph_resources(BackendType backend_type, ggml_backend_t backend, ggml_cgraph * graph, bool evict_cuda_graph_cache = false);
 void validate_backend_graph_supported(ggml_backend_t backend, ggml_cgraph * graph, const char * label);
+// validate_backend_graph_supported for a graph whose weights may be held in
+// CPU extra buffers: first throws for a node that views such a weight, or a
+// matmul of one with a non-contiguous input.
+void validate_backend_graph_with_cpu_extra_buffers(ggml_backend_t backend, ggml_cgraph * graph, const char * label);
 BackendMemorySnapshot query_backend_memory(ggml_backend_t backend, int device_hint);
 BackendMemorySnapshot query_backend_memory(const BackendConfig & config);
 ggml_backend_graph_plan_t create_backend_graph_plan_if_host(ggml_backend_t backend, ggml_cgraph * graph);

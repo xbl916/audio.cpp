@@ -6,6 +6,7 @@
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/sampling/torch_random.h"
 #include "engine/framework/text/chunking.h"
+#include "engine/framework/text/markup_tags.h"
 #include "engine/framework/text/utf8.h"
 #include "engine/framework/io/text.h"
 #include "engine/models/dots_tts/audio_features.h"
@@ -166,13 +167,6 @@ void append_projected(std::vector<float> & dst, const DotsProjectedSequence & pr
     dst.insert(dst.end(), values.begin(), values.end());
 }
 
-std::string lowercase_ascii(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    return value;
-}
-
 std::string trim_ascii(std::string_view value) {
     return engine::io::trim_ascii_whitespace(std::string(value));
 }
@@ -194,44 +188,6 @@ std::string html_unescape(std::string value) {
         }
     }
     return value;
-}
-
-std::string tag_name(std::string_view tag) {
-    size_t pos = 1;
-    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
-        ++pos;
-    }
-    if (pos < tag.size() && tag[pos] == '/') {
-        ++pos;
-    }
-    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
-        ++pos;
-    }
-    const size_t start = pos;
-    while (pos < tag.size()) {
-        const unsigned char ch = static_cast<unsigned char>(tag[pos]);
-        if (!std::isalnum(ch) && tag[pos] != '_' && tag[pos] != '-') {
-            break;
-        }
-        ++pos;
-    }
-    return lowercase_ascii(std::string(tag.substr(start, pos - start)));
-}
-
-bool closing_tag(std::string_view tag) {
-    size_t pos = 1;
-    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
-        ++pos;
-    }
-    return pos < tag.size() && tag[pos] == '/';
-}
-
-bool self_closing_tag(std::string_view tag) {
-    size_t pos = tag.size();
-    while (pos > 0 && std::isspace(static_cast<unsigned char>(tag[pos - 1]))) {
-        --pos;
-    }
-    return pos >= 2 && tag[pos - 2] == '/';
 }
 
 std::optional<std::string> sub_target(std::string_view tag) {
@@ -294,11 +250,11 @@ RenderedEditInstruction render_edit_instruction(const std::string & instruction)
             append_text(std::string_view(instruction).substr(cursor, static_cast<size_t>(match.position()) - cursor));
         }
         const std::string raw_tag = match.str();
-        const std::string tag = tag_name(raw_tag);
+        const std::string tag = engine::text::markup_tag_name(raw_tag);
         if (tag.empty()) {
             throw std::runtime_error("DotTTS edit instruction contains malformed tag");
         }
-        if (closing_tag(raw_tag)) {
+        if (engine::text::is_closing_markup_tag(raw_tag)) {
             if (stack.empty() || stack.back().tag != tag) {
                 throw std::runtime_error("DotTTS edit instruction contains mismatched closing tag: " + raw_tag);
             }
@@ -311,7 +267,7 @@ RenderedEditInstruction render_edit_instruction(const std::string & instruction)
         if (known_edit_empty_tag(tag)) {
             has_operation_tag = true;
             has_non_xvector_disable_tag = true;
-            if (!self_closing_tag(raw_tag)) {
+            if (!engine::text::is_self_closing_markup_tag(raw_tag)) {
                 throw std::runtime_error("DotTTS edit empty tag must be self-closing: " + raw_tag);
             }
             cursor = static_cast<size_t>(match.position() + match.length());
@@ -379,7 +335,7 @@ struct DotsSession::PromptConditioning {
 };
 
 struct DotsSession::SegmentState {
-    DotsLlmState llm;
+    DotsQwen2State llm;
     DotsPatchEncoderState patch;
     DotsFlowDecodeState flow;
     std::vector<float> fm_sequence;
@@ -481,7 +437,11 @@ runtime::RunMode DotsSession::run_mode() const {
 }
 
 void DotsSession::prepare(const runtime::SessionPreparationRequest & request) {
-    runtime::validate_spec_backed_request_options(request.options, *contract_, "DotTTS");
+    auto validation_options = request.options;
+    validation_options.erase("instruct");
+    validation_options.erase("instruction");
+    (void)runtime::find_option(request.options, {"instruction", "instruct"});
+    runtime::validate_spec_backed_request_options(validation_options, *contract_, "DotTTS");
     prepared_defaults_ = make_dots_prepare_defaults(*assets_, request);
     mark_prepared();
 }
@@ -839,6 +799,7 @@ std::vector<DotsLatentMatrix> DotsSession::generate_latent_patches(
     debug::timing_log_scalar("dots_tts.decode.llm_prefill_ms", llm_prefill_ms);
     debug::timing_log_scalar("dots_tts.decode.llm_decode_ms", llm_decode_ms);
     debug::timing_log_scalar("dots_tts.decode.eos_ms", eos_ms);
+    flow_.release_decode_cache();
     return payload;
 }
 
@@ -1143,6 +1104,7 @@ std::vector<DotsLatentMatrix> DotsSession::generate_edit_latent_patches(
     debug::timing_log_scalar("dots_tts.edit.decode.llm_prefill_ms", llm_prefill_ms);
     debug::timing_log_scalar("dots_tts.edit.decode.llm_decode_ms", llm_decode_ms);
     debug::timing_log_scalar("dots_tts.edit.decode.eos_ms", eos_ms);
+    flow_.release_decode_cache();
     return payload;
 }
 
@@ -1191,7 +1153,7 @@ runtime::AudioBuffer DotsSession::synthesize_streaming_segment(
     const std::string & text,
     size_t segment_index,
     PromptConditioning & conditioning,
-    DotsAudioVaeStreamState & stream_state,
+    DotsAudioVAEStreamState & stream_state,
     const runtime::StreamEventCallback & sink) {
     const int64_t merge_steps = request.generation.vocoder_merge_steps;
     runtime::AudioBuffer merged{static_cast<int>(audio_vae_.sample_rate()), 1, {}};
@@ -1280,7 +1242,7 @@ void DotsSession::ensure_audio_vae_loaded() {
     if (audio_vae_.is_loaded()) {
         return;
     }
-    audio_vae_ = DotsAudioVaeComponent::load_from_tensor_source(
+    audio_vae_ = DotsAudioVAEComponent::load_from_tensor_source(
         assets_->vocoder_weights,
         options().backend,
         assets_->config.vocoder,
@@ -1303,7 +1265,7 @@ void DotsSession::ensure_llm_loaded() {
     if (llm_.is_loaded()) {
         return;
     }
-    llm_ = DotsLlmComponent::load_from_tensor_source(
+    llm_ = DotsQwen2Component::load_from_tensor_source(
         assets_->core_weights,
         options().backend,
         assets_->config.llm,
@@ -1326,14 +1288,14 @@ void DotsSession::release_conditioning_phase_components() {
         return;
     }
     speaker_encoder_ = engine::modules::CampplusEncoderComponent();
-    audio_vae_ = DotsAudioVaeComponent();
+    audio_vae_ = DotsAudioVAEComponent();
 }
 
 void DotsSession::release_generation_phase_components() {
     if (!mem_saver_) {
         return;
     }
-    llm_ = DotsLlmComponent();
+    llm_ = DotsQwen2Component();
     patch_encoder_ = DotsPatchEncoderComponent();
     flow_ = DotsFlowComponent();
 }
@@ -1342,7 +1304,7 @@ void DotsSession::release_audio_phase_components() {
     if (!mem_saver_) {
         return;
     }
-    audio_vae_ = DotsAudioVaeComponent();
+    audio_vae_ = DotsAudioVAEComponent();
 }
 
 runtime::AudioBuffer DotsSession::synthesize_chunked(
@@ -1376,7 +1338,10 @@ runtime::TaskResult DotsSession::run(const runtime::TaskRequest & request) {
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("DotTTS run requires an offline session");
     }
-    runtime::validate_spec_backed_request_options(request.options, *contract_, "DotTTS");
+    auto validation_options = request.options;
+    validation_options.erase("instruct");
+    validation_options.erase("instruction");
+    runtime::validate_spec_backed_request_options(validation_options, *contract_, "DotTTS");
     const auto start = Clock::now();
     auto parsed = make_dots_request(*assets_, request, prepared_defaults_);
     runtime::TaskResult result;
@@ -1397,7 +1362,10 @@ void DotsSession::start_stream(const runtime::TaskRequest & request) {
     if (task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error("DotTTS start_stream requires a streaming session");
     }
-    runtime::validate_spec_backed_request_options(request.options, *contract_, "DotTTS");
+    auto validation_options = request.options;
+    validation_options.erase("instruct");
+    validation_options.erase("instruction");
+    runtime::validate_spec_backed_request_options(validation_options, *contract_, "DotTTS");
     reset();
     const auto start = Clock::now();
     auto parsed = make_dots_request(*assets_, request, prepared_defaults_);
@@ -1479,6 +1447,7 @@ runtime::TaskResult DotsSession::finish_stream() {
 
 void DotsSession::reset() {
     streaming_result_.reset();
+    flow_.release_decode_cache();
 }
 
 runtime::StreamEvent DotsSession::process_audio_chunk(const runtime::AudioChunk & chunk) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/core/execution_context.h"
+#include <chrono>
 #include "engine/framework/model_spec/metadata.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/models/meanvc2/assets.h"
@@ -56,10 +57,10 @@ private:
     engine::core::ExecutionContext vocoder_execution_context_;
     MeanVC2StreamingFrontend frontend_;
     MeanVC2BnStreamAdapter bn_adapter_;
-    std::unique_ptr<MeanVC2AsrEncoderRuntime> asr_encoder_;
-    std::unique_ptr<MeanVC2SpeakerEncoderRuntime> speaker_encoder_;
+    std::unique_ptr<MeanVC2WenetConformerRuntime> asr_encoder_;
+    std::unique_ptr<MeanVC2WavlmEcapaEncoderRuntime> speaker_encoder_;
     std::unique_ptr<MeanVC2FlowSamplerRuntime> flow_;
-    std::unique_ptr<MeanVC2VocoderRuntime> vocoder_;
+    std::unique_ptr<MeanVC2VocosRuntime> vocoder_;
     runtime::TaskRequest streaming_request_;
     runtime::AudioBuffer streaming_output_;
     std::vector<float> streaming_bn_buffer_;
@@ -67,6 +68,7 @@ private:
     MeanVC2GtmMemory streaming_speaker_memory_;
     uint64_t streaming_seed_ = 42;
     runtime::StreamEventCallback stream_event_sink_;
+    std::chrono::steady_clock::time_point stream_wall_start_{};
     bool stream_started_ = false;
 };
 

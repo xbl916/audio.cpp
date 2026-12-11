@@ -12,6 +12,7 @@
 #include "engine/community_models/audio8_tts/ar.h"
 #include "engine/community_models/audio8_tts/codec.h"
 #include "engine/community_models/audio8_tts/generator.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -158,15 +159,6 @@ Audio8TtsGenerationOptions generation_options_from_request(const runtime::TaskRe
     return options;
 }
 
-std::string lower_ascii(std::string value) {
-    std::transform(
-        value.begin(),
-        value.end(),
-        value.begin(),
-        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return value;
-}
-
 bool valid_reference_id_char(unsigned char ch) {
     return std::isalnum(ch) != 0 || ch == '-' || ch == '_' || ch == ' ';
 }
@@ -185,7 +177,7 @@ void validate_reference_id(const std::string & id) {
 }
 
 bool is_supported_saved_reference_audio(const fs::path & path) {
-    return lower_ascii(path.extension().string()) == ".wav";
+    return engine::io::lowercase_ascii(path.extension().string()) == ".wav";
 }
 
 std::vector<fs::path> collect_saved_reference_audio_files(const fs::path & directory) {
@@ -396,7 +388,7 @@ Audio8TtsSession::Audio8TtsSession(
     validate_ar_weight_storage(ar_weight_type, "audio8_tts.weight_type");
     validate_codec_weight_storage(codec_weight_type, "audio8_tts.codec_weight_type");
     const int threads = options.backend.threads > 0 ? options.backend.threads : 1;
-    auto ar = std::make_unique<Audio8TtsARRuntime>(
+    auto ar = std::make_unique<Audio8TtsDualARRuntime>(
         assets_,
         options.backend,
         threads,
@@ -497,9 +489,7 @@ Audio8TtsRequest Audio8TtsSession::make_request(const runtime::TaskRequest & req
     if (out.text.empty()) {
         throw std::runtime_error("Audio8 TTS request text must not be empty");
     }
-    // Common Traditional -> Simplified conversion if no Cantonese language specified.
-    // Uses shared utility in engine::text::chinese_variant (OpenCC TSCharacters).
-    // Keep Traditional when language is yue/cantonese.
+    // Apply the shared language-aware Chinese-script policy to text and references.
     const auto language = extract_request_language(request);
     out.text = engine::text::maybe_convert_traditional_to_simplified_opt(out.text, language);
     for (auto & ref : out.references) {
@@ -604,6 +594,7 @@ runtime::StreamingPolicy Audio8TtsSession::streaming_policy() const {
 }
 
 void Audio8TtsSession::start_stream(const runtime::TaskRequest & request) {
+    stream_wall_start_ = std::chrono::steady_clock::now();
     require_prepared("Audio8 TTS streaming");
     if (task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error("Audio8 TTS start_stream requires a streaming session");
@@ -646,6 +637,7 @@ runtime::TaskResult Audio8TtsSession::finish_stream() {
     runtime::TaskResult task_result;
     task_result.audio_output = std::move(stream_merged_audio_);
     reset();
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(stream_wall_start_));
     return task_result;
 }
 
@@ -748,7 +740,7 @@ void Audio8TtsSession::initialize_streaming_request(const runtime::TaskRequest &
         } else if (!arktts_request.text.empty()) {
             chunk_text = arktts_request.text;
         }
-        // Apply Traditional->Simplified conversion for streaming chunks as well
+        // Apply the same language-aware normalization to streaming chunks
         // (chunk_text_request was built from original request before conversion).
         chunk_text = engine::text::maybe_convert_traditional_to_simplified_opt(chunk_text, stream_language_);
         stream_text_chunks_.push_back(std::move(chunk_text));

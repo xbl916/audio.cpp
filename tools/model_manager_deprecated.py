@@ -599,7 +599,23 @@ CATALOG: tuple[ModelPackage, ...] = (
         ),
     ),
     ModelPackage(
-        id="vietneu_tts_v3_turbo",
+        id="qwen3_tts_0_6b_custom_voice",
+        display_name="Qwen3 TTS 12Hz 0.6B Custom Voice",
+        target_directory="Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        source=SnapshotSource(repo_id="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
+        required_files=(
+            "config.json",
+            "generation_config.json",
+            "model.safetensors",
+            "speech_tokenizer/config.json",
+            "speech_tokenizer/model.safetensors",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+        ),
+    ),
+    ModelPackage(
+        id="vieneu_v3_turbo_v3_turbo",
         display_name="VieNeu-TTS v3 Turbo Base",
         target_directory="VieNeu-TTS-v3-Turbo",
         source=SnapshotSource(repo_id="phuocnguyen90/VieNeu-TTS-v3-Turbo-GGUF"),
@@ -612,7 +628,7 @@ CATALOG: tuple[ModelPackage, ...] = (
             "special_tokens_map.json",
         ),
         description="Installs VieNeu-TTS v3 Turbo GGUF model and configuration sidecars for C++ inference.",
-        family="vietneu_tts",
+        family="vieneu_v3_turbo",
         tasks=("tts",),
     ),
     ModelPackage(
@@ -2095,7 +2111,7 @@ def install_composite_snapshot(
             subprocess.run(
                 [
                     sys.executable,
-                    str(REPO_ROOT / "tools" / "community_models" / "convert_glm_tts.py"),
+                    str(REPO_ROOT / 'tools/gguf/glm_tts_weights_prepare.py'),
                     "--model-dir",
                     str(staged_package_root),
                     "--overwrite",

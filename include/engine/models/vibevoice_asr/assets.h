@@ -11,6 +11,8 @@
 
 namespace engine::models::vibevoice_asr {
 
+struct VibeVoiceASRImplementation;
+
 struct VibeVoiceTokenizerConfig {
     int64_t channels = 1;
     bool causal = true;
@@ -35,7 +37,7 @@ struct VibeVoiceTokenizerConfig {
     std::string decoder_depths;
 };
 
-struct VibeVoiceDecoderConfig {
+struct VibeVoiceQwen2Config {
     int64_t hidden_size = 0;
     int64_t intermediate_size = 0;
     int64_t max_position_embeddings = 0;
@@ -74,7 +76,7 @@ struct VibeVoiceConfig {
     std::string torch_dtype;
     VibeVoiceTokenizerConfig acoustic_tokenizer;
     VibeVoiceTokenizerConfig semantic_tokenizer;
-    VibeVoiceDecoderConfig decoder;
+    VibeVoiceQwen2Config decoder;
     VibeVoiceDiffusionHeadConfig diffusion_head;
 };
 
@@ -96,7 +98,8 @@ struct VibeVoiceProcessorConfig {
 
 struct VibeVoiceASRAssets {
     assets::ResourceBundle resources;
-    std::string family = "vibevoice_asr";
+    const std::string & family() const;
+    const VibeVoiceASRImplementation * impl = nullptr;
     VibeVoiceConfig config;
     VibeVoiceProcessorConfig processor;
     std::shared_ptr<const assets::TensorSource> model_weights;

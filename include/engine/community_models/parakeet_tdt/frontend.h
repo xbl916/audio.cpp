@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/framework/audio/dsp.h"
+#include "engine/framework/audio/nemo_mel_frontend.h"
 #include "engine/framework/runtime/session.h"
 #include "engine/community_models/parakeet_tdt/assets.h"
 
@@ -17,6 +17,13 @@ struct ParakeetFrontendFeatures {
     int64_t feature_dim = 0;
 };
 
+class WindowFrontend {
+public:
+    virtual ~WindowFrontend() = default;
+    virtual ParakeetFrontendFeatures extract(const runtime::AudioBuffer & window, int64_t start_sample) = 0;
+    virtual void reset() = 0;
+};
+
 class ParakeetFrontend {
 public:
     explicit ParakeetFrontend(std::shared_ptr<const ParakeetTDTAssets> assets);
@@ -24,13 +31,8 @@ public:
     ParakeetFrontendFeatures extract(
         const engine::runtime::AudioBuffer & audio,
         bool center) const;
-    std::vector<float> prepare_waveform(const engine::runtime::AudioBuffer & audio) const;
-    ParakeetFrontendFeatures extract_waveform(const std::vector<float> & waveform, bool center) const;
-
 private:
-    std::shared_ptr<const ParakeetTDTAssets> assets_;
-    engine::audio::SparseMelFilterbank filterbank_;
-    std::vector<float> window_;
+    engine::audio::NemoMelFrontend frontend_;
 };
 
 }  // namespace engine::community_models::parakeet_tdt

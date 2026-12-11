@@ -2,6 +2,10 @@
 #include "cpu_kernels.h"
 
 #include "engine/models/kokoro_tts/assets.h"
+#include "engine/models/kokoro_tts/rknn_generator.h"
+#ifdef ENGINE_HAVE_NEON
+#include "engine/models/kokoro_tts/neon_generator.h"
+#endif
 
 #include "engine/framework/audio/dsp.h"
 #include "engine/framework/core/backend.h"
@@ -59,6 +63,23 @@ std::vector<float> make_zero_tensor_2d(int64_t rows, int64_t cols) {
 
 float & tensor_at(std::vector<float> & values, int64_t row, int64_t col, int64_t cols) {
     return values[tensor_offset_2d(row, col, cols)];
+}
+
+// The predictor's decoder latent as one row-major [rows][cols] block, read out of the
+// predictor's graph tensor when it keeps one.
+std::vector<float> read_decoder_x(const PredictorOutputs & predictor) {
+    if (predictor.decoder_x_tensor == nullptr) {
+        return predictor.decoder_x;
+    }
+    std::vector<float> values(
+        static_cast<size_t>(std::max(int64_t{0}, predictor.decoder_x_rows) *
+                            std::max(int64_t{0}, predictor.decoder_x_cols)),
+        0.0f);
+    const size_t elements = std::min(
+        values.size(), static_cast<size_t>(ggml_nelements(predictor.decoder_x_tensor)));
+    ggml_backend_tensor_get(
+        predictor.decoder_x_tensor, values.data(), 0, elements * sizeof(float));
+    return values;
 }
 
 struct TimeMaskInputs {
@@ -309,7 +330,7 @@ modules::ConvTranspose1dWeights make_conv_transpose1d_weights(
     const KokoroWeights::WeightNormConvTranspose1dWeights & conv) {
     (void)ctx;
     modules::ConvTranspose1dWeights weights = {};
-    weights.weight = conv.groups == 1 ? conv.weight : conv.dense_weight;
+    weights.weight = conv.weight;
     if (conv.use_bias) {
         weights.bias = conv.bias;
     }
@@ -429,7 +450,8 @@ bool can_use_phase_shuffle_conv_transpose1d(const KokoroWeights::WeightNormConvT
 ggml_tensor * build_phase_shuffle_conv_transpose1d_bct_decoder(
     ggml_context * ctx,
     ggml_tensor * input,
-    const KokoroWeights::WeightNormConvTranspose1dWeights & conv) {
+    const KokoroWeights::WeightNormConvTranspose1dWeights & conv,
+    bool allow_cpu_fastpath) {
     if (!can_use_phase_shuffle_conv_transpose1d(conv)) {
         throw std::runtime_error("kokoro decoder phase-shuffle conv transpose shape is unsupported");
     }
@@ -437,7 +459,7 @@ ggml_tensor * build_phase_shuffle_conv_transpose1d_bct_decoder(
         throw std::runtime_error("kokoro decoder phase-shuffle conv was not prepared");
     }
 
-    ggml_tensor * phases = build_decoder_conv1d_bct(ctx, input, *conv.phase_shuffle_conv, false);
+    ggml_tensor * phases = build_decoder_conv1d_bct(ctx, input, *conv.phase_shuffle_conv, allow_cpu_fastpath);
     phases = ggml_reshape_4d(ctx, phases, phases->ne[0], conv.stride, conv.out_channels, 1);
     ggml_tensor * interleaved = ggml_cont(ctx, ggml_permute(ctx, phases, 1, 0, 2, 3));
     return ggml_reshape_3d(ctx, interleaved, input->ne[0] * conv.stride, conv.out_channels, 1);
@@ -905,11 +927,12 @@ ggml_tensor * build_generator_resblock(
     bool use_time_masks) {
     ggml_tensor * current = x;
     for (size_t i = 0; i < block.convs1.size(); ++i) {
-        ggml_tensor * xt =
-            build_adaptive_instance_norm_bct_decoder(ctx, current, block.adain1[i], style, time_masks, use_time_masks, allow_cpu_fastpath);
+        ggml_tensor * xt = build_adaptive_instance_norm_bct_decoder(
+            ctx, current, block.adain1[i], style, time_masks, use_time_masks, allow_cpu_fastpath);
         xt = build_snake1d_bct_decoder(ctx, xt, block.alpha1[i], allow_cpu_fastpath);
         xt = build_decoder_conv1d_bct(ctx, xt, block.convs1[i], allow_cpu_fastpath);
-        xt = build_adaptive_instance_norm_bct_decoder(ctx, xt, block.adain2[i], style, time_masks, use_time_masks, allow_cpu_fastpath);
+        xt = build_adaptive_instance_norm_bct_decoder(
+            ctx, xt, block.adain2[i], style, time_masks, use_time_masks, allow_cpu_fastpath);
         xt = build_snake1d_bct_decoder(ctx, xt, block.alpha2[i], allow_cpu_fastpath);
         xt = build_decoder_conv1d_bct(ctx, xt, block.convs2[i], allow_cpu_fastpath);
         current = ggml_add(ctx, xt, current);
@@ -933,6 +956,8 @@ struct GeneratorGraphSession {
     ggml_cgraph * graph = nullptr;
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t gallocr = nullptr;
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> blas{nullptr, ggml_backend_free};
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> scheduler{nullptr, ggml_backend_sched_free};
 
     GeneratorGraphSession(
         const KokoroWeights::GeneratorWeights & weights_in,
@@ -962,6 +987,19 @@ struct GeneratorGraphSession {
 
         try {
             const bool allow_cpu_fastpath = !use_device_backend;
+            // All generator convolutions share conv_weight_type. Preserve the existing
+            // non-F32 convolution path instead of asking BLAS to dequantize it.
+            if (!use_device_backend && weights->conv_post.weight.type == GGML_TYPE_F32 &&
+                ggml_backend_reg_by_name("BLAS")) {
+                blas.reset(ggml_backend_init_by_name("BLAS", nullptr));
+                if (!blas) throw std::runtime_error("Kokoro generator BLAS initialization failed");
+                const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(blas.get()));
+                const auto set_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
+                if (!set_threads) throw std::runtime_error("Kokoro BLAS backend has no thread control");
+                set_threads(blas.get(), n_threads);
+            }
+            engine::debug::trace_log_scalar("kokoro.decoder.generator.blas_enabled", static_cast<bool>(blas));
 
             decoder_x_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, decoder_frame_capacity, 512, 1);
             conditioning_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, conditioning_frame_capacity, 22, 1);
@@ -988,8 +1026,8 @@ struct GeneratorGraphSession {
                     false);
 
                 ggml_tensor * x = ggml_leaky_relu(ctx, current, 0.1f, false);
-                x = use_device_backend
-                    ? build_phase_shuffle_conv_transpose1d_bct_decoder(ctx, x, *stage.up)
+                x = (use_device_backend || blas)
+                    ? build_phase_shuffle_conv_transpose1d_bct_decoder(ctx, x, *stage.up, allow_cpu_fastpath)
                     : build_conv_transpose1d_bct_decoder(ctx, x, *stage.up);
                 if (stage.reflect_pad) {
                     x = reflect_pad_left_1_bct_decoder(ctx, x);
@@ -1021,19 +1059,32 @@ struct GeneratorGraphSession {
 
             core::set_backend_threads(backend, n_threads);
             const double alloc_ms = measure_ms([&]() {
-                gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-                if (gallocr != nullptr) {
-                    if (!ggml_gallocr_alloc_graph(gallocr, graph)) {
+                if (blas) {
+                    ggml_backend_t backends[] = {blas.get(), backend};
+                    scheduler.reset(ggml_backend_sched_new(backends, nullptr, 2, ggml_graph_size(graph), false, false));
+                    if (!scheduler) throw std::runtime_error("Kokoro BLAS scheduler creation failed");
+                    if (!ggml_backend_sched_alloc_graph(scheduler.get(), graph))
+                        throw std::runtime_error("Kokoro generator scheduled allocation failed");
+                } else {
+                    gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                    if (gallocr != nullptr && !ggml_gallocr_alloc_graph(gallocr, graph)) {
                         ggml_gallocr_free(gallocr);
                         gallocr = nullptr;
                     }
                 }
             });
-            if (gallocr == nullptr) {
+            if (!scheduler && gallocr == nullptr) {
                 throw std::runtime_error(
                     std::string("failed to allocate Kokoro generator graph ") +
                     (use_device_backend ? "device" : "host") +
                     " tensors");
+            }
+            if (scheduler) {
+                int blas_nodes = 0;
+                for (int i = 0; i < ggml_graph_n_nodes(graph); ++i)
+                    blas_nodes += ggml_graph_node(graph, i)->op == GGML_OP_MUL_MAT &&
+                        ggml_backend_sched_get_tensor_backend(scheduler.get(), ggml_graph_node(graph, i)) == blas.get();
+                engine::debug::trace_log_scalar("kokoro.decoder.generator.blas_matmul_nodes", blas_nodes);
             }
             const double materialize_ms = measure_ms([&]() {
                 std::vector<float> decoder(static_cast<size_t>(512 * decoder_frame_capacity), 0.0f);
@@ -1047,6 +1098,7 @@ struct GeneratorGraphSession {
             engine::debug::timing_log_scalar("kokoro.graph.build.decoder_generator_alloc_ms", alloc_ms);
             engine::debug::timing_log_scalar("kokoro.graph.build.decoder_generator_materialize_ms", materialize_ms);
         } catch (...) {
+            scheduler.reset();
             if (gallocr) {
                 ggml_gallocr_free(gallocr);
             }
@@ -1059,6 +1111,7 @@ struct GeneratorGraphSession {
     }
 
     ~GeneratorGraphSession() {
+        scheduler.reset();
         if (gallocr) {
             ggml_gallocr_free(gallocr);
         }
@@ -1139,7 +1192,8 @@ struct GeneratorGraphSession {
         core::set_backend_threads(backend, n_threads);
         ggml_status status = GGML_STATUS_SUCCESS;
         const double compute_ms = measure_ms([&]() {
-            status = engine::core::compute_backend_graph(backend, graph);
+            status = scheduler ? ggml_backend_sched_graph_compute(scheduler.get(), graph)
+                               : engine::core::compute_backend_graph(backend, graph);
         });
         engine::debug::timing_log_scalar("kokoro.decoder.generator.graph.compute_ms", compute_ms);
         if (status != GGML_STATUS_SUCCESS) {
@@ -1242,7 +1296,7 @@ private:
 
 }  // namespace
 
-struct KokoroDecoderRuntime::Impl {
+struct KokoroIstftNetDecoderRuntime::Impl {
     std::shared_ptr<const KokoroWeights> weights;
     int n_threads = 1;
     bool use_device_backend = false;
@@ -1251,6 +1305,16 @@ struct KokoroDecoderRuntime::Impl {
     audio::STFTConfig inverse_stft_config;
     std::unique_ptr<ConditioningGraphRuntime> conditioning_graph;
     GeneratorGraphRuntime generator_graph;
+#ifdef ENGINE_HAVE_NEON
+    std::unique_ptr<KokoroNeonGenerator> neon_generator;
+#endif
+    // Selected by `kokoro_tts.exec_plan.generator`: the generator stage runs on
+    // the NPU, so the ggml generator graph is never prepared.
+    std::unique_ptr<engine::models::kokoro_tts::KokoroTtsRknnGenerator> rknn_generator;
+    // Set by exec_plan.generator.params.gain: the ggml generator graph stays prepared to
+    // render one full-length CPU decode per utterance, whose loudness corrects each NPU
+    // window (see KokoroTtsRknnGenerator::run's `reference`).
+    bool rknn_generator_gain = false;
 
     Impl(
         std::shared_ptr<const KokoroWeights> weights_in,
@@ -1258,7 +1322,11 @@ struct KokoroDecoderRuntime::Impl {
         int n_threads_in,
         bool use_device_backend_in,
         uint64_t rng_seed_in,
-        KokoroDecoderCapacityContract contract_in)
+        KokoroIstftNetDecoderCapacityContract contract_in,
+        const std::string & rknn_generator_path = {},
+        int64_t rknn_generator_overlap = 0,
+        bool rknn_generator_gain_in = false,
+        bool use_neon_generator = false)
         : weights(std::move(weights_in)),
           n_threads(std::max(1, n_threads_in)),
           use_device_backend(use_device_backend_in),
@@ -1272,11 +1340,33 @@ struct KokoroDecoderRuntime::Impl {
               audio::STFTPadMode::Reflect,
               audio::STFTFamily::Kokoro,
           }),
-          generator_graph(weights->decoder.generator, weights->style_dim, backend, n_threads, use_device_backend) {
+          generator_graph(weights->decoder.generator, weights->style_dim, backend, n_threads, use_device_backend),
+          rknn_generator_gain(rknn_generator_gain_in) {
+        if (use_neon_generator) {
+#ifdef ENGINE_HAVE_NEON
+            if (use_device_backend) throw std::runtime_error("Kokoro NEON generator requires CPU");
+            neon_generator = std::make_unique<KokoroNeonGenerator>(weights->decoder.generator, int(weights->style_dim));
+#else
+            throw std::runtime_error("Kokoro NEON generator requires ENGINE_ENABLE_NEON=ON");
+#endif
+        }
+        if (!rknn_generator_path.empty()) {
+            const auto & gen = weights->decoder.generator;
+            int64_t per_frame = gen.gen_istft_hop_size;
+            for (const auto & up : gen.ups) {
+                per_frame *= up.stride;
+            }
+            rknn_generator = std::make_unique<engine::models::kokoro_tts::KokoroTtsRknnGenerator>(
+                rknn_generator_path,
+                int64_t{512},
+                (gen.gen_istft_n_fft / 2 + 1) * 2,
+                per_frame,
+                rknn_generator_overlap);
+        }
         prepare(contract_in);
     }
 
-    void prepare(KokoroDecoderCapacityContract contract) {
+    void prepare(KokoroIstftNetDecoderCapacityContract contract) {
         conditioning_graph.reset();
         conditioning_graph = std::make_unique<ConditioningGraphRuntime>(
             weights->decoder.generator,
@@ -1285,34 +1375,54 @@ struct KokoroDecoderRuntime::Impl {
             contract.conditioning_frames,
             n_threads,
             use_device_backend);
+#ifdef ENGINE_HAVE_NEON
+        if (neon_generator) return;
+#endif
+        if (rknn_generator != nullptr && !rknn_generator_gain) {
+            // The generator stage runs on the NPU; its ggml graph, arena and dequantized
+            // weights are all dead weight. The gain knob is the exception: it renders a
+            // full-length decode that the NPU windows are corrected against.
+            return;
+        }
         generator_graph.prepare(
             contract.decoder_frames,
             contract.conditioning_frames);
     }
 };
 
-KokoroDecoderRuntime::KokoroDecoderRuntime(
+KokoroIstftNetDecoderRuntime::KokoroIstftNetDecoderRuntime(
     std::shared_ptr<const KokoroWeights> weights,
     ggml_backend_t backend,
     int n_threads,
     bool use_device_backend,
     uint64_t rng_seed,
-    KokoroDecoderCapacityContract contract)
+    KokoroIstftNetDecoderCapacityContract contract,
+    const std::string & rknn_generator_path,
+    int64_t rknn_generator_overlap,
+    bool rknn_generator_gain,
+    bool neon_generator)
     : impl_(std::make_unique<Impl>(
           std::move(weights),
           backend,
           n_threads,
           use_device_backend,
           rng_seed,
-          contract)) {}
+          contract,
+          rknn_generator_path,
+          rknn_generator_overlap,
+          rknn_generator_gain, neon_generator)) {}
 
-KokoroDecoderRuntime::~KokoroDecoderRuntime() = default;
+KokoroIstftNetDecoderRuntime::~KokoroIstftNetDecoderRuntime() = default;
 
-void KokoroDecoderRuntime::prepare(KokoroDecoderCapacityContract contract) {
+void KokoroIstftNetDecoderRuntime::set_seed(uint64_t seed) {
+    impl_->rng_seed = seed;
+}
+
+void KokoroIstftNetDecoderRuntime::prepare(KokoroIstftNetDecoderCapacityContract contract) {
     impl_->prepare(contract);
 }
 
-std::vector<float> KokoroDecoderRuntime::decode(
+std::vector<float> KokoroIstftNetDecoderRuntime::decode(
     const PredictorOutputs & predictor,
     const std::vector<float> & ref_s) {
     if (static_cast<int64_t>(ref_s.size()) != 256) {
@@ -1330,7 +1440,46 @@ std::vector<float> KokoroDecoderRuntime::decode(
     });
 
     std::vector<float> generator_output;
+    int64_t generator_output_cols = 0;
+    const int64_t bins = impl_->inverse_stft_config.n_fft / 2 + 1;
     generator_ms = measure_ms([&]() {
+#ifdef ENGINE_HAVE_NEON
+        if (impl_->neon_generator) {
+            generator_output = impl_->neon_generator->run(read_decoder_x(predictor), int(predictor.decoder_x_cols),
+                conditioning->features, int(conditioning->feature_cols), style_decoder, impl_->n_threads).values;
+            generator_output_cols = static_cast<int64_t>(generator_output.size()) / bins / 2;
+            return;
+        }
+#endif
+        if (impl_->rknn_generator != nullptr) {
+            const std::vector<float> decoder_x = read_decoder_x(predictor);
+            // The conditioning is measured in spectrogram columns (60 per latent frame plus
+            // the reflect pad); the generator window is measured in latent frames.
+            const int64_t columns_per_frame = impl_->rknn_generator->columns_per_frame();
+            const int64_t latent_frames = (conditioning->valid_feature_cols - 1) / columns_per_frame;
+            // The gain knob's reference: one full-length CPU decode, whose per-window
+            // loudness the NPU windows are corrected toward.
+            std::vector<float> full_out;
+            if (impl_->rknn_generator_gain) {
+                full_out = impl_->generator_graph.run(
+                    predictor.decoder_x,
+                    predictor.decoder_x_rows,
+                    predictor.decoder_x_cols,
+                    predictor.decoder_x_tensor,
+                    *conditioning,
+                    style_decoder);
+            }
+            generator_output = impl_->rknn_generator->run(
+                decoder_x.data(),
+                predictor.decoder_x_cols,
+                conditioning->features.data(),
+                conditioning->feature_cols,
+                style_decoder.data(),
+                latent_frames,
+                impl_->rknn_generator_gain ? full_out.data() : nullptr);
+            generator_output_cols = latent_frames * columns_per_frame + 1;
+            return;
+        }
         generator_output = impl_->generator_graph.run(
             predictor.decoder_x,
             predictor.decoder_x_rows,
@@ -1338,9 +1487,9 @@ std::vector<float> KokoroDecoderRuntime::decode(
             predictor.decoder_x_tensor,
             *conditioning,
             style_decoder);
+        generator_output_cols = static_cast<int64_t>(generator_output.size()) / bins / 2;
     });
-    const int64_t bins = impl_->inverse_stft_config.n_fft / 2 + 1;
-    const int64_t generated_frames = static_cast<int64_t>(generator_output.size()) / (bins * 2);
+    const int64_t generated_frames = generator_output_cols;
     const int64_t frames = conditioning->valid_feature_cols;
     if (frames <= 0 || frames > generated_frames) {
         throw std::runtime_error("Kokoro decoder valid spectrogram frame count exceeds generated output");

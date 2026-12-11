@@ -11,15 +11,18 @@
 #include "engine/models/yue2/tokenizer_text.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace engine::models::yue2 {
 
 struct Yue2RunResult {
-    runtime::AudioBuffer audio;
+    std::optional<runtime::AudioBuffer> audio;
     std::string plan_abc_text;
     bool plan_abc_truncated = false;
+    std::vector<int32_t> semantic_codes;
+    bool semantic_truncated = false;
 };
 
 class Yue2PipelineRuntime {
@@ -35,8 +38,17 @@ public:
         size_t ar_decode_graph_arena_bytes,
         size_t nar_graph_arena_bytes,
         size_t vae_graph_arena_bytes,
-        Yue2DevicePlacement devices = {},
-        core::AttentionPreference attention_preference = core::AttentionPreference::Auto);
+        core::AttentionPreference attention_preference = core::AttentionPreference::Auto,
+        int64_t nar_attention_tile_rows = 0,
+        bool mem_saver = true,
+        bool packed_projections = false,
+        int64_t kv_cache_alignment = 1,
+        int64_t vae_tile_frames = 0,
+        int64_t nar_window_frames = 0,
+        int64_t nar_overlap_frames = 0,
+        bool nar_prefix_cache = false,
+        bool compact_kv = false,
+        Yue2DevicePlacement devices = {});
     ~Yue2PipelineRuntime();
 
     Yue2Plan plan(const Yue2Request & request);

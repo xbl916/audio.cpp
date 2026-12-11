@@ -2,11 +2,12 @@
 
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/dsp.h"
+#include "engine/framework/audio/kaldi_fbank.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <mutex>
+#include <utility>
 #include <stdexcept>
 #include <vector>
 
@@ -30,24 +31,8 @@ int64_t reflect_index(int64_t index, int64_t size) {
     return index;
 }
 
-const std::vector<float> & povey_window() {
-    static const std::vector<float> value = [] {
-        constexpr float kPi = 3.14159265358979323846F;
-        std::vector<float> result(static_cast<size_t>(kWindow), 0.0F);
-        for (int64_t index = 0; index < kWindow; ++index) {
-            const float hann =
-                0.5F - 0.5F * std::cos(
-                    2.0F * kPi * static_cast<float>(index) /
-                    static_cast<float>(kWindow - 1));
-            result[static_cast<size_t>(index)] = std::pow(hann, 0.85F);
-        }
-        return result;
-    }();
-    return value;
-}
-
-const std::vector<float> & filterbank() {
-    static const std::vector<float> value = [] {
+const engine::audio::SparseMelFilterbank & filterbank() {
+    static const auto value = [] {
         auto mel = [](float hz) {
             return 1127.0F * std::log(1.0F + hz / 700.0F);
         };
@@ -71,7 +56,10 @@ const std::vector<float> & filterbank() {
                 }
             }
         }
-        return result;
+        engine::audio::AudioTensor dense;
+        dense.shape = {kMels, kBins};
+        dense.values = std::move(result);
+        return engine::audio::MelFilterbank{}.prepare_sparse(dense);
     }();
     return value;
 }
@@ -98,7 +86,7 @@ KrokoFbankFeatures compute_kroko_fbank(
         (static_cast<int64_t>(waveform.size()) + kHop / 2) / kHop;
     std::vector<float> framed(
         static_cast<size_t>(frames * kNfft), 0.0F);
-    const auto & window = povey_window();
+    const auto & window = engine::audio::cached_kaldi_povey_window(kWindow);
     const int64_t samples = static_cast<int64_t>(waveform.size());
     for (int64_t frame = 0; frame < frames; ++frame) {
         const int64_t start = frame * kHop + kHop / 2 - kWindow / 2;
@@ -152,11 +140,12 @@ KrokoFbankFeatures compute_kroko_fbank(
     for (int64_t frame = 0; frame < frames; ++frame) {
         for (int64_t band = 0; band < kMels; ++band) {
             float energy = 0.0F;
-            for (int64_t bin = 0; bin < kBins; ++bin) {
+            for (int64_t bin = banks.starts[static_cast<size_t>(band)];
+                 bin < banks.ends[static_cast<size_t>(band)]; ++bin) {
                 const float value = magnitude.values[
                     static_cast<size_t>(frame * (kNfft / 2 + 1) + bin)];
                 energy += value * value *
-                    banks[static_cast<size_t>(band * kBins + bin)];
+                    banks.dense.values[static_cast<size_t>(band * kBins + bin)];
             }
             result.values[static_cast<size_t>(frame * kMels + band)] =
                 std::log(std::max(

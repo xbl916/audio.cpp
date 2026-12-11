@@ -80,8 +80,20 @@ std::vector<int32_t> codec_from_semantic_tokens(const std::vector<int32_t> & tok
     return out;
 }
 
-Yue2ArSamplingWindow abc_window(const Yue2GenerationConfig & generation) {
-    return Yue2ArSamplingWindow{
+std::vector<int32_t> semantic_tokens_from_codec(const std::vector<int32_t> & codec) {
+    std::vector<int32_t> out;
+    out.reserve(codec.size());
+    for (const int32_t index : codec) {
+        if (index < 0 || index >= kCodecSize) {
+            throw std::runtime_error("Yue2 semantic prefix codec index is out of range");
+        }
+        out.push_back(kCodecOffset + index);
+    }
+    return out;
+}
+
+Yue2ARSamplingWindow abc_window(const Yue2GenerationConfig & generation) {
+    return Yue2ARSamplingWindow{
         0,
         kEodToken,
         kAbcEndToken,
@@ -91,8 +103,8 @@ Yue2ArSamplingWindow abc_window(const Yue2GenerationConfig & generation) {
     };
 }
 
-Yue2ArSamplingWindow semantic_window(const Yue2GenerationConfig & generation) {
-    return Yue2ArSamplingWindow{
+Yue2ARSamplingWindow semantic_window(const Yue2GenerationConfig & generation) {
+    return Yue2ARSamplingWindow{
         kCodecOffset,
         kCodecOffset + kCodecSize,
         kMusicEndToken,
@@ -117,8 +129,17 @@ public:
         size_t ar_decode_graph_arena_bytes,
         size_t nar_graph_arena_bytes,
         size_t vae_graph_arena_bytes,
-        Yue2DevicePlacement devices,
-        core::AttentionPreference attention_preference)
+        core::AttentionPreference attention_preference,
+        int64_t nar_attention_tile_rows,
+        bool mem_saver,
+        bool packed_projections,
+        int64_t kv_cache_alignment,
+        int64_t vae_tile_frames,
+        int64_t nar_window_frames,
+        int64_t nar_overlap_frames,
+        bool nar_prefix_cache,
+        bool compact_kv,
+        Yue2DevicePlacement devices)
         : contexts(execution),
           ar_execution(&contexts.get(devices.ar)),
           nar_execution(&contexts.get(devices.nar)),
@@ -132,7 +153,16 @@ public:
           ar_prefill_graph_arena_bytes(ar_prefill_graph_arena_bytes),
           ar_decode_graph_arena_bytes(ar_decode_graph_arena_bytes),
           nar_graph_arena_bytes(nar_graph_arena_bytes),
-          vae_graph_arena_bytes(vae_graph_arena_bytes) {
+          vae_graph_arena_bytes(vae_graph_arena_bytes),
+          nar_attention_tile_rows(nar_attention_tile_rows),
+          mem_saver(mem_saver),
+          packed_projections(packed_projections),
+          kv_cache_alignment(kv_cache_alignment),
+          vae_tile_frames(vae_tile_frames),
+          nar_window_frames(nar_window_frames),
+          nar_overlap_frames(nar_overlap_frames),
+          nar_prefix_cache(nar_prefix_cache),
+          compact_kv(compact_kv) {
         if (!this->assets) {
             throw std::runtime_error("Yue2 pipeline requires assets");
         }
@@ -165,31 +195,43 @@ public:
     Yue2SemanticResult generate_semantic(const Yue2Request & request, Yue2Plan plan) {
         Yue2SemanticResult out;
         out.plan = std::move(plan);
-        if (request.cot != Yue2CotMode::Off && request.abc.empty()) {
-            ensure_ar();
-            const auto abc_start = Clock::now();
-            out.plan.abc_ids = ar->generate(out.plan.prefix, abc_window(request.generation), request.seed);
-            engine::debug::timing_log_scalar("yue2.semantic.abc_generate_ms", engine::debug::elapsed_ms(abc_start));
-            out.plan.truncated = static_cast<int64_t>(out.plan.abc_ids.size()) >= request.generation.abc.max_tokens;
-            out.plan.prefix.insert(out.plan.prefix.end(), out.plan.abc_ids.begin(), out.plan.abc_ids.end());
-            out.plan.prefix.push_back(kAbcEndToken);
-            out.plan.prefix.push_back(kMusicStartToken);
-            engine::debug::timing_log_scalar("yue2.semantic.abc_generated_tokens", out.plan.abc_ids.size());
-            engine::debug::timing_log_scalar("yue2.semantic.abc_truncated", out.plan.truncated);
-            ar->release_runtime_graphs();
+        generate_plan_abc(request, out.plan);
+        const auto forced = semantic_tokens_from_codec(request.semantic_prefix);
+        if (!forced.empty() &&
+            static_cast<int64_t>(forced.size()) >= request.generation.semantic.max_tokens) {
+            // The prefix already fills the window: nothing would be sampled, so
+            // the AR prefill and its logits are skipped. stop_after=audio still
+            // prefills the stream once, in the NAR stage, for its conditioning.
+            out.tokens = forced;
+            out.truncated = true;
+            engine::debug::timing_log_scalar("yue2.semantic.tokens", out.tokens.size());
+            engine::debug::timing_log_scalar("yue2.semantic.truncated", out.truncated);
+            return out;
         }
         ensure_ar();
         const auto neg = negative_prefix(request, tokenizer, out.plan.abc_ids);
+        std::vector<int32_t> style_prefix;
+        if (request.lyrics_guidance_scale >= 0.0F &&
+            request.lyrics_guidance_scale != request_guidance_scale(request)) {
+            auto style_request = request;
+            style_request.lyrics.clear();
+            style_prefix = token_prefixes(style_request, tokenizer, out.plan.abc_ids);
+            if (style_request.cot != Yue2CotMode::Off && style_request.abc.empty()) {
+                style_prefix.push_back(kAbcEndToken);
+                style_prefix.push_back(kMusicStartToken);
+            }
+        }
         out.tokens = ar->generate_cfg(
             out.plan.prefix,
             neg,
             semantic_window(request.generation),
             request_guidance_scale(request),
-            request.seed);
+            request.seed,
+            forced, style_prefix, request.lyrics_guidance_scale);
         out.truncated = static_cast<int64_t>(out.tokens.size()) >= request.generation.semantic.max_tokens;
         engine::debug::timing_log_scalar("yue2.semantic.tokens", out.tokens.size());
         engine::debug::timing_log_scalar("yue2.semantic.truncated", out.truncated);
-        ar->release_runtime_graphs();
+        if (mem_saver) ar->release_runtime_graphs();
         return out;
     }
 
@@ -207,8 +249,8 @@ public:
         return nar->synthesize(
             semantic.plan.prefix,
             codec,
-            [this](const std::vector<int32_t> & tokens) {
-                return ar->prefill_device_state(tokens);
+            [this](const std::vector<int32_t> & tokens, size_t shared_prefix) {
+                return ar->prefill_device_state(tokens, shared_prefix);
             },
             noise,
             seed,
@@ -222,7 +264,7 @@ public:
         if (frames <= 0 || static_cast<int64_t>(latents.size()) != frames * channels) {
             throw std::runtime_error("Yue2 VAE latent shape mismatch");
         }
-        const int64_t core_frames = assets->config.vae.decode_core_frames;
+        const int64_t core_frames = vae_tile_frames > 0 ? vae_tile_frames : assets->config.vae.decode_core_frames;
         const int64_t halo_frames = assets->config.vae.decode_halo_frames;
         const int64_t ratio = assets->config.vae.downsampling_ratio;
         if (core_frames <= 0 || halo_frames < 0 || ratio <= 0) {
@@ -292,19 +334,23 @@ public:
     }
 
     Yue2RunResult run(const Yue2Request & request) {
-        nar.reset();
-        ar.reset();
-        vae.reset();
+        if (mem_saver) {
+            nar.reset();
+            ar.reset();
+            vae.reset();
+        }
         if (engine::debug::trace_log_enabled()) {
             std::ostringstream settings;
             settings << "seed=" << request.seed
                      << " cot=" << cot_mode_name(request.cot)
+                     << " stop_after=" << stop_after_name(request.stop_after)
                      << " guidance_scale=" << request_guidance_scale(request)
                      << " num_inference_steps=" << request.generation.ode_steps
                      << " context=" << request.generation.context
                      << " abc=" << (request.abc.empty() ?
                          (request.cot == Yue2CotMode::Off ? "none" : "generated") : "provided")
-                     << " nar_noise=" << (request.nar_noise.empty() ? "generated" : "provided");
+                     << " nar_noise=" << (request.nar_noise.empty() ? "generated" : "provided")
+                     << " semantic_prefix_frames=" << request.semantic_prefix.size();
             engine::debug::trace_log_scalar("yue2.request", settings.str());
             for (const bool abc : {true, false}) {
                 if (abc && (request.cot == Yue2CotMode::Off || !request.abc.empty())) {
@@ -325,29 +371,43 @@ public:
         const auto plan_start = Clock::now();
         auto planned = plan(request);
         engine::debug::timing_log_scalar("yue2.plan_ms", engine::debug::elapsed_ms(plan_start, Clock::now()));
+        Yue2RunResult out;
+        if (request.stop_after == Yue2StopAfter::Abc) {
+            generate_plan_abc(request, planned);
+            if (mem_saver) ar.reset();
+            attach_plan_abc(request, planned, out);
+            return out;
+        }
         const auto semantic_start = Clock::now();
         auto semantic = generate_semantic(request, std::move(planned));
         engine::debug::timing_log_scalar("yue2.semantic_ms", engine::debug::elapsed_ms(semantic_start, Clock::now()));
+        if (request.export_semantic) {
+            out.semantic_codes = codec_from_semantic_tokens(semantic.tokens);
+            out.semantic_truncated = semantic.truncated;
+        }
+        attach_plan_abc(request, semantic.plan, out);
+        if (request.stop_after == Yue2StopAfter::Semantic) {
+            if (request.export_semantic && out.semantic_codes.empty()) {
+                throw std::runtime_error("Yue2 semantic generation produced no codec tokens");
+            }
+            if (mem_saver) ar.reset();
+            return out;
+        }
         const auto nar_start = Clock::now();
         auto latents = synthesize_latents(semantic, request.generation, request.nar_noise, request.seed);
         engine::debug::timing_log_scalar("yue2.nar_ms", engine::debug::elapsed_ms(nar_start, Clock::now()));
         const int64_t frames = static_cast<int64_t>(latents.size()) / assets->config.model.latent_dim;
-        nar.reset();
-        ar.reset();
+        if (mem_saver) {
+            nar.reset();
+            ar.reset();
+        }
         const auto vae_start = Clock::now();
         auto audio = decode_audio(latents, frames);
         engine::debug::timing_log_scalar("yue2.vae_decode_ms", engine::debug::elapsed_ms(vae_start, Clock::now()));
-        if (vae) {
+        if (mem_saver && vae) {
             vae->release_runtime_graphs();
         }
-        Yue2RunResult out;
         out.audio = std::move(audio);
-        if (request.cot != Yue2CotMode::Off && request.abc.empty() && !semantic.plan.abc_ids.empty()) {
-            const auto decode_start = Clock::now();
-            out.plan_abc_text = tokenizer.decode(semantic.plan.abc_ids);
-            engine::debug::timing_log_scalar("yue2.plan.abc_decode_ms", engine::debug::elapsed_ms(decode_start, Clock::now()));
-            out.plan_abc_truncated = semantic.plan.truncated;
-        }
         return out;
     }
 
@@ -364,19 +424,50 @@ public:
     }
 
 private:
+    void generate_plan_abc(const Yue2Request & request, Yue2Plan & plan) {
+        if (request.cot == Yue2CotMode::Off || !request.abc.empty()) {
+            return;
+        }
+        ensure_ar();
+        const auto abc_start = Clock::now();
+        plan.abc_ids = ar->generate(plan.prefix, abc_window(request.generation), request.seed);
+        engine::debug::timing_log_scalar("yue2.semantic.abc_generate_ms", engine::debug::elapsed_ms(abc_start));
+        plan.truncated = static_cast<int64_t>(plan.abc_ids.size()) >= request.generation.abc.max_tokens;
+        plan.prefix.insert(plan.prefix.end(), plan.abc_ids.begin(), plan.abc_ids.end());
+        plan.prefix.push_back(kAbcEndToken);
+        plan.prefix.push_back(kMusicStartToken);
+        engine::debug::timing_log_scalar("yue2.semantic.abc_generated_tokens", plan.abc_ids.size());
+        engine::debug::timing_log_scalar("yue2.semantic.abc_truncated", plan.truncated);
+        if (mem_saver) ar->release_runtime_graphs();
+    }
+
+    void attach_plan_abc(const Yue2Request & request, const Yue2Plan & plan, Yue2RunResult & out) {
+        if (request.cot == Yue2CotMode::Off || !request.abc.empty() || plan.abc_ids.empty()) {
+            return;
+        }
+        const auto decode_start = Clock::now();
+        out.plan_abc_text = tokenizer.decode(plan.abc_ids);
+        engine::debug::timing_log_scalar("yue2.plan.abc_decode_ms", engine::debug::elapsed_ms(decode_start, Clock::now()));
+        out.plan_abc_truncated = plan.truncated;
+    }
+
     void ensure_ar() {
         if (ar) {
             return;
         }
         const auto start = Clock::now();
         engine::debug::timing_log_scalar("yue2.ar.device", ar_execution->config().device);
-        ar = std::make_unique<Yue2ArRuntime>(
+        ar = std::make_unique<Yue2ARRuntime>(
             *ar_execution,
             assets,
             model_weight_type,
             model_weight_context_bytes,
             ar_prefill_graph_arena_bytes,
-            ar_decode_graph_arena_bytes);
+            ar_decode_graph_arena_bytes,
+            packed_projections,
+            kv_cache_alignment,
+            nar_prefix_cache,
+            compact_kv);
         engine::debug::timing_log_scalar("yue2.ar.init_ms", engine::debug::elapsed_ms(start));
     }
 
@@ -411,13 +502,16 @@ private:
         }
         const auto start = Clock::now();
         engine::debug::timing_log_scalar("yue2.nar.device", nar_execution->config().device);
-        nar = std::make_unique<Yue2NarRuntime>(
+        nar = std::make_unique<Yue2NARRuntime>(
             *nar_execution,
             assets,
             model_weight_type,
             model_weight_context_bytes,
             nar_graph_arena_bytes,
-            allow_flash_attention);
+            allow_flash_attention,
+            nar_attention_tile_rows,
+            nar_window_frames,
+            nar_overlap_frames);
         engine::debug::timing_log_scalar("yue2.nar.init_ms", engine::debug::elapsed_ms(start));
     }
 
@@ -436,9 +530,18 @@ private:
     size_t ar_decode_graph_arena_bytes = 0;
     size_t nar_graph_arena_bytes = 0;
     size_t vae_graph_arena_bytes = 0;
+    int64_t nar_attention_tile_rows = 0;
+    bool mem_saver = true;
+    bool packed_projections = false;
+    int64_t kv_cache_alignment = 1;
+    int64_t vae_tile_frames = 0;
+    int64_t nar_window_frames = 0;
+    int64_t nar_overlap_frames = 0;
+    bool nar_prefix_cache = false;
+    bool compact_kv = false;
     std::unique_ptr<codecs::OobleckAudioVaeRuntime> vae;
-    std::unique_ptr<Yue2ArRuntime> ar;
-    std::unique_ptr<Yue2NarRuntime> nar;
+    std::unique_ptr<Yue2ARRuntime> ar;
+    std::unique_ptr<Yue2NARRuntime> nar;
 };
 
 Yue2PipelineRuntime::Yue2PipelineRuntime(
@@ -452,8 +555,17 @@ Yue2PipelineRuntime::Yue2PipelineRuntime(
     size_t ar_decode_graph_arena_bytes,
     size_t nar_graph_arena_bytes,
     size_t vae_graph_arena_bytes,
-    Yue2DevicePlacement devices,
-    core::AttentionPreference attention_preference)
+    core::AttentionPreference attention_preference,
+    int64_t nar_attention_tile_rows,
+    bool mem_saver,
+    bool packed_projections,
+    int64_t kv_cache_alignment,
+    int64_t vae_tile_frames,
+    int64_t nar_window_frames,
+    int64_t nar_overlap_frames,
+    bool nar_prefix_cache,
+    bool compact_kv,
+    Yue2DevicePlacement devices)
     : impl_(std::make_unique<Impl>(
           execution,
           std::move(assets),
@@ -465,8 +577,17 @@ Yue2PipelineRuntime::Yue2PipelineRuntime(
           ar_decode_graph_arena_bytes,
           nar_graph_arena_bytes,
           vae_graph_arena_bytes,
-          devices,
-          attention_preference)) {}
+          attention_preference,
+          nar_attention_tile_rows,
+          mem_saver,
+          packed_projections,
+          kv_cache_alignment,
+          vae_tile_frames,
+          nar_window_frames,
+          nar_overlap_frames,
+          nar_prefix_cache,
+          compact_kv,
+          devices)) {}
 
 Yue2PipelineRuntime::~Yue2PipelineRuntime() = default;
 
